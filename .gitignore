@@ -1,0 +1,78 @@
+# Python bytecode and packaging
+__pycache__/
+*.pyc
+*.pyo
+*$py.class
+*.so
+.Python
+/build/
+develop-eggs/
+/dist/
+eggs/
+.eggs/
+/sdist/
+/wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Local Python environments and uv cache
+/.venv/
+/venv/
+/env/
+/ENV/
+/.uv/
+
+# IDE
+/.vscode/
+/.idea/
+*.swp
+*.swo
+*~
+
+# CodeBuddy
+/.codebuddy/
+
+# Environment
+.env
+.env.*
+!.env.example
+
+# Runtime files
+/logs/
+/volumes/
+/uploads/
+*.log
+*.pid
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.sqlite[3]-journal
+*.sqlite[3]-shm
+*.sqlite[3]-wal
+*.sqlite-journal
+*.sqlite-shm
+*.sqlite-wal
+*.tmp
+
+# OS
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Pytest
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# MyPy
+.mypy_cache/
+.dmypy.json
+dmypy.json
+
+# Ruff
+.ruff_cache/
