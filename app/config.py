@@ -4,6 +4,7 @@
 """
 
 from typing import Dict, Any
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -11,7 +12,7 @@ class Settings(BaseSettings):
     """应用配置"""
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=(".env.langfuse", ".env"),
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
@@ -38,6 +39,12 @@ class Settings(BaseSettings):
     # RAG 配置
     rag_top_k: int = 3
     rag_model: str = "qwen-max"  # 使用快速响应模型，不带扩展思考
+
+    langfuse_tracing_enabled: bool = False
+    langfuse_base_url: str = "http://127.0.0.1:3000"
+    langfuse_public_key: str = ""
+    langfuse_secret_key: SecretStr = SecretStr("")
+    langfuse_sample_rate: float = Field(default=1.0, ge=0, le=1)
 
     # 文档分块配置
     chunk_max_size: int = 800

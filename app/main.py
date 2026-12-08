@@ -7,6 +7,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
+from asyncio import to_thread
 from contextlib import asynccontextmanager
 import os
 
@@ -14,6 +15,7 @@ from app.config import config
 from loguru import logger
 from app.api import chat, health, file, aiops
 from app.core.milvus_client import milvus_manager
+from app.core.tracing import start_tracing, stop_tracing
 
 
 @asynccontextmanager
@@ -33,12 +35,14 @@ async def lifespan(app: FastAPI):
     
     logger.info("=" * 60)
     
-    yield
-    
-    # 关闭时执行
-    logger.info(" 正在关闭 Milvus 连接...")
-    milvus_manager.close()
-    logger.info(f"👋 {config.app_name} 关闭")
+    start_tracing()
+    try:
+        yield
+    finally:
+        await to_thread(stop_tracing)
+        logger.info(" 正在关闭 Milvus 连接...")
+        milvus_manager.close()
+        logger.info(f"👋 {config.app_name} 关闭")
 
 
 # 创建 FastAPI 应用

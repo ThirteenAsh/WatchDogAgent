@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][ValidateSet('start', 'stop')][string]$Action)
+param([Parameter(Mandatory)][ValidateSet('start', 'stop', 'restart-api')][string]$Action)
 
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
@@ -71,6 +71,11 @@ try {
     Write-Host 'Synchronizing dependencies from uv.lock...'
     & uv --system-certs sync --locked --no-dev
     if ($LASTEXITCODE -ne 0) { throw 'uv sync failed.' }
+
+    if ($Action -eq 'restart-api') {
+        Stop-AppService 'api'
+        $services = $services | Where-Object { $_.Name -eq 'api' }
+    }
 
     foreach ($service in $services) {
         $name = $service.Name

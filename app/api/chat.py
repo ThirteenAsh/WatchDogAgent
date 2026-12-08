@@ -4,6 +4,7 @@
 """
 
 import json
+from contextlib import aclosing
 from fastapi import APIRouter, HTTPException
 from sse_starlette.sse import EventSourceResponse
 from app.models.request import ChatRequest, ClearRequest
@@ -93,66 +94,68 @@ async def chat_stream(request: ChatRequest):
 
     async def event_generator():
         try:
-            async for chunk in rag_agent_service.query_stream(request.question, session_id=request.id):
-                chunk_type = chunk.get("type", "unknown")
-                chunk_data = chunk.get("data", None)
+            chunks = rag_agent_service.query_stream(request.question, session_id=request.id)
+            async with aclosing(chunks):
+                async for chunk in chunks:
+                    chunk_type = chunk.get("type", "unknown")
+                    chunk_data = chunk.get("data", None)
 
-                # 处理调试类型消息（新增）
-                if chunk_type == "debug":
-                    # 调试信息，可以选择发送或忽略
-                    yield {
-                        "event": "message",
-                        "data": json.dumps({
-                            "type": "debug",
-                            "node": chunk.get("node", "unknown"),
-                            "message_type": chunk.get("message_type", "unknown")
-                        }, ensure_ascii=False)
-                    }
-                elif chunk_type == "tool_call":
-                    # 发送工具调用事件（可选，前端可以显示工具调用状态）
-                    yield {
-                        "event": "message",
-                        "data": json.dumps({
-                            "type": "tool_call",
-                            "data": chunk_data
-                        }, ensure_ascii=False)
-                    }
-                elif chunk_type == "search_results":
-                    # 发送检索结果（可选，前端可以忽略）
-                    yield {
-                        "event": "message",
-                        "data": json.dumps({
-                            "type": "search_results",
-                            "data": chunk_data
-                        }, ensure_ascii=False)
-                    }
-                elif chunk_type == "content":
-                    # 发送内容块 - 关键：data 必须是 JSON 字符串
-                    yield {
-                        "event": "message",
-                        "data": json.dumps({
-                            "type": "content",
-                            "data": chunk_data
-                        }, ensure_ascii=False)
-                    }
-                elif chunk_type == "complete":
-                    # 发送完成信号
-                    yield {
-                        "event": "message",
-                        "data": json.dumps({
-                            "type": "done",
-                            "data": chunk_data
-                        }, ensure_ascii=False)
-                    }
-                elif chunk_type == "error":
-                    # 发送错误信息
-                    yield {
-                        "event": "message",
-                        "data": json.dumps({
-                            "type": "error",
-                            "data": str(chunk_data)
-                        }, ensure_ascii=False)
-                    }
+                    # 处理调试类型消息（新增）
+                    if chunk_type == "debug":
+                        # 调试信息，可以选择发送或忽略
+                        yield {
+                            "event": "message",
+                            "data": json.dumps({
+                                "type": "debug",
+                                "node": chunk.get("node", "unknown"),
+                                "message_type": chunk.get("message_type", "unknown")
+                            }, ensure_ascii=False)
+                        }
+                    elif chunk_type == "tool_call":
+                        # 发送工具调用事件（可选，前端可以显示工具调用状态）
+                        yield {
+                            "event": "message",
+                            "data": json.dumps({
+                                "type": "tool_call",
+                                "data": chunk_data
+                            }, ensure_ascii=False)
+                        }
+                    elif chunk_type == "search_results":
+                        # 发送检索结果（可选，前端可以忽略）
+                        yield {
+                            "event": "message",
+                            "data": json.dumps({
+                                "type": "search_results",
+                                "data": chunk_data
+                            }, ensure_ascii=False)
+                        }
+                    elif chunk_type == "content":
+                        # 发送内容块 - 关键：data 必须是 JSON 字符串
+                        yield {
+                            "event": "message",
+                            "data": json.dumps({
+                                "type": "content",
+                                "data": chunk_data
+                            }, ensure_ascii=False)
+                        }
+                    elif chunk_type == "complete":
+                        # 发送完成信号
+                        yield {
+                            "event": "message",
+                            "data": json.dumps({
+                                "type": "done",
+                                "data": chunk_data
+                            }, ensure_ascii=False)
+                        }
+                    elif chunk_type == "error":
+                        # 发送错误信息
+                        yield {
+                            "event": "message",
+                            "data": json.dumps({
+                                "type": "error",
+                                "data": str(chunk_data)
+                            }, ensure_ascii=False)
+                        }
 
             logger.info(f"[会话 {request.id}] 流式对话完成")
 

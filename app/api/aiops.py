@@ -3,6 +3,7 @@ AIOps 智能运维接口
 """
 
 import json
+from contextlib import aclosing
 from fastapi import APIRouter
 from sse_starlette.sse import EventSourceResponse
 from loguru import logger
@@ -126,16 +127,18 @@ async def diagnose_stream(request: AIOpsRequest):
 
     async def event_generator():
         try:
-            async for event in aiops_service.diagnose(session_id=session_id):
-                # 发送事件
-                yield {
-                    "event": "message",
-                    "data": json.dumps(event, ensure_ascii=False)
-                }
+            events = aiops_service.diagnose(session_id=session_id)
+            async with aclosing(events):
+                async for event in events:
+                    # 发送事件
+                    yield {
+                        "event": "message",
+                        "data": json.dumps(event, ensure_ascii=False)
+                    }
 
-                # 如果是完成或错误事件，结束流
-                if event.get("type") in ["complete", "error"]:
-                    break
+                    # 如果是完成或错误事件，结束流
+                    if event.get("type") in ["complete", "error"]:
+                        break
 
             logger.info(f"[会话 {session_id}] AIOps 诊断流式响应完成")
 
