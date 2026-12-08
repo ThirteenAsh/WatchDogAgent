@@ -1,0 +1,136 @@
+name: watch-dog-langfuse
+
+x-langfuse-env: &langfuse-env
+  NEXTAUTH_URL: http://127.0.0.1:3000
+  DATABASE_URL: postgresql://langfuse:${LF_POSTGRES_PASSWORD:?Run langfuse-local.ps1}@postgres:5432/langfuse
+  SALT: ${LF_SALT:?Run langfuse-local.ps1}
+  ENCRYPTION_KEY: ${LF_ENCRYPTION_KEY:?Run langfuse-local.ps1}
+  TELEMETRY_ENABLED: 'false'
+  CLICKHOUSE_MIGRATION_URL: clickhouse://clickhouse:9000
+  CLICKHOUSE_URL: http://clickhouse:8123
+  CLICKHOUSE_USER: langfuse
+  CLICKHOUSE_PASSWORD: ${LF_CLICKHOUSE_PASSWORD:?Run langfuse-local.ps1}
+  CLICKHOUSE_CLUSTER_ENABLED: 'false'
+  REDIS_HOST: redis
+  REDIS_AUTH: ${LF_REDIS_PASSWORD:?Run langfuse-local.ps1}
+  LANGFUSE_S3_EVENT_UPLOAD_BUCKET: langfuse
+  LANGFUSE_S3_EVENT_UPLOAD_REGION: auto
+  LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: langfuse
+  LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: ${LF_MINIO_PASSWORD:?Run langfuse-local.ps1}
+  LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: http://minio:9000
+  LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: 'true'
+  LANGFUSE_S3_MEDIA_UPLOAD_BUCKET: langfuse
+  LANGFUSE_S3_MEDIA_UPLOAD_REGION: auto
+  LANGFUSE_S3_MEDIA_UPLOAD_ACCESS_KEY_ID: langfuse
+  LANGFUSE_S3_MEDIA_UPLOAD_SECRET_ACCESS_KEY: ${LF_MINIO_PASSWORD:?Run langfuse-local.ps1}
+  LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT: http://minio:9000
+  LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE: 'true'
+
+x-langfuse-depends: &langfuse-depends
+  postgres: { condition: service_healthy }
+  clickhouse: { condition: service_healthy }
+  redis: { condition: service_healthy }
+  minio: { condition: service_healthy }
+
+x-service-defaults: &service-defaults
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: { max-size: '10m', max-file: '3' }
+
+services:
+  langfuse-web:
+    <<: *service-defaults
+    image: langfuse/langfuse:4.94.0
+    depends_on: *langfuse-depends
+    ports: ['127.0.0.1:3000:3000']
+    environment:
+      <<: *langfuse-env
+      NEXTAUTH_SECRET: ${LF_AUTH_SECRET:?Run langfuse-local.ps1}
+      AUTH_DISABLE_SIGNUP: 'true'
+      LANGFUSE_INIT_ORG_ID: watch-dog-local
+      LANGFUSE_INIT_ORG_NAME: Watch Dog Local
+      LANGFUSE_INIT_PROJECT_ID: watch-dog-ops-agent
+      LANGFUSE_INIT_PROJECT_NAME: Watch Dog Ops Agent
+      LANGFUSE_INIT_PROJECT_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:?Run langfuse-local.ps1}
+      LANGFUSE_INIT_PROJECT_SECRET_KEY: ${LANGFUSE_SECRET_KEY:?Run langfuse-local.ps1}
+      LANGFUSE_INIT_USER_EMAIL: ${LANGFUSE_INIT_USER_EMAIL:?Run langfuse-local.ps1}
+      LANGFUSE_INIT_USER_NAME: Local Admin
+      LANGFUSE_INIT_USER_PASSWORD: ${LANGFUSE_INIT_USER_PASSWORD:?Run langfuse-local.ps1}
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://langfuse-web:3000/api/public/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+      start_period: 20s
+
+  langfuse-worker:
+    <<: *service-defaults
+    image: langfuse/langfuse-worker:4.94.0
+    depends_on: *langfuse-depends
+    environment: *langfuse-env
+
+  postgres:
+    <<: *service-defaults
+    image: postgres:17
+    environment:
+      POSTGRES_USER: langfuse
+      POSTGRES_DB: langfuse
+      POSTGRES_PASSWORD: ${LF_POSTGRES_PASSWORD:?Run langfuse-local.ps1}
+      TZ: UTC
+    volumes: [postgres-data:/var/lib/postgresql/data]
+    healthcheck:
+      test: [CMD, pg_isready, -U, langfuse, -d, langfuse]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  clickhouse:
+    <<: *service-defaults
+    image: clickhouse/clickhouse-server:26.3.62.3
+    user: '101:101'
+    environment:
+      CLICKHOUSE_DB: default
+      CLICKHOUSE_USER: langfuse
+      CLICKHOUSE_PASSWORD: ${LF_CLICKHOUSE_PASSWORD:?Run langfuse-local.ps1}
+    volumes: [clickhouse-data:/var/lib/clickhouse, clickhouse-logs:/var/log/clickhouse-server]
+    healthcheck:
+      test: [CMD, wget, --quiet, --spider, 'http://localhost:8123/ping']
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  redis:
+    <<: *service-defaults
+    image: redis:7
+    environment:
+      REDISCLI_AUTH: ${LF_REDIS_PASSWORD:?Run langfuse-local.ps1}
+    command: [redis-server, --requirepass, '${LF_REDIS_PASSWORD:?Run langfuse-local.ps1}', --maxmemory-policy, noeviction]
+    volumes: [redis-data:/data]
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  minio:
+    <<: *service-defaults
+    image: cgr.dev/chainguard/minio@sha256:b76ffa2ab2e8ce1e2616995370c6c512c8acca40643f3c4240be6b1a67ae504c
+    entrypoint: sh
+    command: -c 'mkdir -p /data/langfuse && exec minio server /data'
+    environment:
+      MINIO_ROOT_USER: langfuse
+      MINIO_ROOT_PASSWORD: ${LF_MINIO_PASSWORD:?Run langfuse-local.ps1}
+    volumes: [minio-data:/data]
+    healthcheck:
+      test: [CMD, mc, ready, local]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+volumes:
+  postgres-data:
+  clickhouse-data:
+  clickhouse-logs:
+  redis-data:
+  minio-data:

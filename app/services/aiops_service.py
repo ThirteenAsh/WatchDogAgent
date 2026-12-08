@@ -3,12 +3,14 @@
 基于 LangGraph 官方教程实现
 """
 
+from contextlib import aclosing
 from typing import AsyncGenerator, Dict, Any
 from langgraph.graph import StateGraph, END
 from langgraph.checkpoint.memory import MemorySaver
 from loguru import logger
 
 from app.agent.aiops import PlanExecuteState, planner, executor, replanner
+from app.core.tracing import TracedRun
 
 
 # 节点名称常量
@@ -95,6 +97,7 @@ class AIOpsService:
         """
         logger.info(f"[会话 {session_id}] 开始执行任务: {user_input}")
 
+        trace = TracedRun("aiops.diagnose", session_id)
         try:
             # 初始化状态
             initial_state: PlanExecuteState = {
@@ -104,34 +107,29 @@ class AIOpsService:
                 "response": ""
             }
 
-            # 流式执行工作流
-            config_dict = {
-                "configurable": {
-                    "thread_id": session_id
-                }
-            }
-
-            async for event in self.graph.astream(
+            events = self.graph.astream(
                 input=initial_state,
-                config=config_dict,
+                config=trace.config,
                 stream_mode="updates"
-            ):
-                # 解析事件
-                for node_name, node_output in event.items():
-                    logger.info(f"节点 '{node_name}' 输出事件")
+            )
+            async with aclosing(events):
+                async for event in events:
+                    # 解析事件
+                    for node_name, node_output in event.items():
+                        logger.info(f"节点 '{node_name}' 输出事件")
 
-                    # 根据节点类型生成不同的事件
-                    if node_name == NODE_PLANNER:
-                        yield self._format_planner_event(node_output)
+                        # 根据节点类型生成不同的事件
+                        if node_name == NODE_PLANNER:
+                            yield self._format_planner_event(node_output)
 
-                    elif node_name == NODE_EXECUTOR:
-                        yield self._format_executor_event(node_output)
+                        elif node_name == NODE_EXECUTOR:
+                            yield self._format_executor_event(node_output)
 
-                    elif node_name == NODE_REPLANNER:
-                        yield self._format_replanner_event(node_output)
+                        elif node_name == NODE_REPLANNER:
+                            yield self._format_replanner_event(node_output)
 
             # 获取最终状态
-            final_state = self.graph.get_state(config_dict)
+            final_state = self.graph.get_state(trace.config)
             final_response = ""
 
             # 安全地获取响应（处理 values 可能为 None 的情况）
@@ -139,6 +137,7 @@ class AIOpsService:
                 final_response = final_state.values.get("response", "")
 
             # 发送完成事件
+            trace.finish("completed")
             yield {
                 "type": "complete",
                 "stage": "complete",
@@ -149,12 +148,15 @@ class AIOpsService:
             logger.info(f"[会话 {session_id}] 任务执行完成")
 
         except Exception as e:
+            trace.finish("error")
             logger.error(f"[会话 {session_id}] 任务执行失败: {e}", exc_info=True)
             yield {
                 "type": "error",
                 "stage": "error",
                 "message": f"任务执行出错: {str(e)}"
             }
+        finally:
+            trace.finish("cancelled")
 
     async def diagnose(
         self,
@@ -245,21 +247,23 @@ class AIOpsService:
                 - 所有内容必须基于工具查询的真实数据，严禁编造
                 - 如果某个步骤失败，在结论中如实说明，不要跳过""")
 
-        async for event in self.execute(aiops_task, session_id):
-            # 转换事件格式以兼容旧的 API
-            if event.get("type") == "complete":
-                # 将 response 包装为 diagnosis 格式
-                yield {
-                    "type": "complete",
-                    "stage": "diagnosis_complete",
-                    "message": "诊断流程完成",
-                    "diagnosis": {
-                        "status": "completed",
-                        "report": event.get("response", "")
+        events = self.execute(aiops_task, session_id)
+        async with aclosing(events):
+            async for event in events:
+                # 转换事件格式以兼容旧的 API
+                if event.get("type") == "complete":
+                    # 将 response 包装为 diagnosis 格式
+                    yield {
+                        "type": "complete",
+                        "stage": "diagnosis_complete",
+                        "message": "诊断流程完成",
+                        "diagnosis": {
+                            "status": "completed",
+                            "report": event.get("response", "")
+                        }
                     }
-                }
-            else:
-                yield event
+                else:
+                    yield event
 
     def _format_planner_event(self, state: Dict | None) -> Dict:
         """格式化 Planner 节点事件"""

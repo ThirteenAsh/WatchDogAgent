@@ -4,6 +4,7 @@
 支持真正的流式输出和更好的模型适配。
 """
 
+from contextlib import aclosing
 from typing import Annotated, Any, AsyncGenerator, Dict, Sequence
 
 from langchain.agents import create_agent
@@ -20,6 +21,7 @@ from typing_extensions import TypedDict
 from langchain_qwq import ChatQwen
 
 from app.config import config
+from app.core.tracing import TracedRun
 from app.tools import get_current_time, retrieve_knowledge
 from app.agent.mcp_client import get_mcp_client_with_retry
 
@@ -185,6 +187,7 @@ class RagAgentService:
         Returns:
             str: 完整答案
         """
+        trace = TracedRun("rag.chat", session_id)
         try:
             await self._initialize_agent()
 
@@ -199,16 +202,9 @@ class RagAgentService:
             # 构建 Agent 输入
             agent_input = {"messages": messages}
 
-            # 配置 thread_id（用于会话持久化）
-            config_dict = {
-                "configurable": {
-                    "thread_id": session_id
-                }
-            }
-
             result = await self.agent.ainvoke(
                 input=agent_input,
-                config=config_dict,
+                config=trace.config,
             )
 
             # 提取最终答案
@@ -223,14 +219,19 @@ class RagAgentService:
                     logger.info(f"[会话 {session_id}] Agent 调用了工具: {tool_names}")
 
                 logger.info(f"[会话 {session_id}] RAG Agent 查询完成（非流式）")
+                trace.finish("completed")
                 return answer
 
             logger.warning(f"[会话 {session_id}] Agent 返回结果为空")
+            trace.finish("completed")
             return ""
 
         except Exception as e:
+            trace.finish("error")
             logger.error(f"[会话 {session_id}] RAG Agent 查询失败（非流式）: {e}")
             raise
+        finally:
+            trace.finish("cancelled")
 
     async def query_stream(
         self,
@@ -249,6 +250,7 @@ class RagAgentService:
                 - type: "content" | "tool_call" | "complete" | "error"
                 - data: 具体内容
         """
+        trace = TracedRun("rag.chat_stream", session_id)
         try:
             await self._initialize_agent()
 
@@ -263,45 +265,44 @@ class RagAgentService:
             # 构建 Agent 输入
             agent_input = {"messages": messages}
 
-            # 配置 thread_id（用于会话持久化）
-            config_dict = {
-                "configurable": {
-                    "thread_id": session_id
-                }
-            }
-
-            async for token, metadata in self.agent.astream(
+            events = self.agent.astream(
                 input=agent_input,
-                config=config_dict,
+                config=trace.config,
                 stream_mode="messages",
-            ):
-                node_name = metadata.get('langgraph_node', 'unknown') if isinstance(metadata, dict) else 'unknown'
-                message_type = type(token).__name__
+            )
+            async with aclosing(events):
+                async for token, metadata in events:
+                    node_name = metadata.get('langgraph_node', 'unknown') if isinstance(metadata, dict) else 'unknown'
+                    message_type = type(token).__name__
 
-                if message_type in ("AIMessage", "AIMessageChunk"):
-                    content_blocks = getattr(token, 'content_blocks', None)
+                    if message_type in ("AIMessage", "AIMessageChunk"):
+                        content_blocks = getattr(token, 'content_blocks', None)
 
-                    if content_blocks and isinstance(content_blocks, list):
-                        for block in content_blocks:
-                            if isinstance(block, dict) and block.get('type') == 'text':
-                                text_content = block.get('text', '')
-                                if text_content:
-                                    yield {
-                                        "type": "content",
-                                        "data": text_content,
-                                        "node": node_name
-                                    }
+                        if content_blocks and isinstance(content_blocks, list):
+                            for block in content_blocks:
+                                if isinstance(block, dict) and block.get('type') == 'text':
+                                    text_content = block.get('text', '')
+                                    if text_content:
+                                        yield {
+                                            "type": "content",
+                                            "data": text_content,
+                                            "node": node_name
+                                        }
 
             logger.info(f"[会话 {session_id}] RAG Agent 查询完成（流式）")
+            trace.finish("completed")
             yield {"type": "complete"}
 
         except Exception as e:
+            trace.finish("error")
             logger.error(f"[会话 {session_id}] RAG Agent 查询失败（流式）: {e}")
             yield {
                 "type": "error",
                 "data": str(e)
             }
             raise
+        finally:
+            trace.finish("cancelled")
 
     def get_session_history(self, session_id: str) -> list:
         """

@@ -357,7 +357,7 @@ body {
     max-width: 100%;
 }
 
-/* AI消息图标 - 蓝色四角星 */
+/* AI 消息头像 */
 .message-avatar {
     width: 32px;
     height: 32px;
@@ -375,9 +375,12 @@ body {
     box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
 }
 
-.message.assistant .message-avatar svg {
+.message.assistant .message-avatar::before {
+    content: "";
     width: 20px;
     height: 20px;
+    background-color: #fff;
+    mask: url("/static/openai.svg") center / contain no-repeat;
 }
 
 /* 消息内容容器 */

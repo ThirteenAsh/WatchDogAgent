@@ -31,6 +31,8 @@ dependencies = [
     # langchain-mcp-adapters 0.3.1 uses the MCP SDK 1.x API.
     "fastmcp>=2.14.0,<4",
     "langchain-qwq>=0.3.4",
+    "langfuse>=5.3,<6",
+    "opentelemetry-sdk>=1.46,<2",
     "mcp<2",
     "typing-extensions",
     "tzdata; sys_platform == 'win32'",
