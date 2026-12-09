@@ -14,25 +14,13 @@
 
 ## 排查步骤
 
-### 步骤1: 获取当前时间
-**工具**: `get_current_time`
-**目的**: 确定告警发生的时间范围，用于后续日志查询
+### 步骤1 确定服务和时间范围
 
-### 步骤2: 查询系统日志
-**工具**: `query_logs`
-**参数要求**:
-- **地域**: `ap-guangzhou` (广州)
-- **日志主题**: `system-metrics`
-- **时间范围**: 最近30分钟
-- **查询条件**: `level:ERROR OR cpu_usage:>80`
+使用告警里的服务名和时间。全量排查时先调用 `list_services()`，再逐个使用 `services` 中返回的服务名。默认检查最近 30 分钟。
 
-**查询示例**:
-```
-地域: ap-guangzhou
-日志主题: system-metrics
-时间范围: 2024-01-20 14:00:00 到 2024-01-20 14:30:00
-查询语句: cpu_usage > 80 AND service_name:*
-```
+### 步骤2 查询 CPU 和内存指标
+
+调用 `query_cpu_metrics`，并用 `query_memory_metrics` 检查内存是否同步升高。两个工具都传实际 `service_name` 和同一时间范围，时间参数格式为 `YYYY-MM-DD HH:MM:SS`。
 
 ### 步骤3: 分析CPU消耗进程
 查看日志中的进程信息，重点关注：
@@ -41,13 +29,9 @@
 - 进程启动时间
 - 进程所属服务
 
-### 步骤4: 查询应用日志
-**工具**: `query_logs`
-**参数要求**:
-- **地域**: `ap-guangzhou`
-- **日志主题**: `application-logs`
-- **时间范围**: 与告警时间一致
-- **查询条件**: `level:ERROR OR level:WARN`
+### 步骤4 查询应用日志
+
+调用 `search_topic_by_service_name`，传实际 `service_name` 和 `fuzzy=False`。将返回的 `topic_id` 传给 `search_log`，两个时间参数传已计算好的整数毫秒时间戳。重点检查同一时间范围内的 ERROR 和 WARN 日志。没有匹配主题时记录日志缺口，继续分析监控指标。
 
 ## 常见原因分析
 

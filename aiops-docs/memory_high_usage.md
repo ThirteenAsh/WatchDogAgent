@@ -14,32 +14,17 @@
 
 ## 排查步骤
 
-### 步骤1: 获取当前时间
-**工具**: `get_current_time`
-**目的**: 确定告警发生的时间范围
+### 步骤1 确定服务和时间范围
 
-### 步骤2: 查询系统监控日志
-**工具**: `query_logs`
-**参数要求**:
-- **地域**: `ap-guangzhou`
-- **日志主题**: `system-metrics`
-- **时间范围**: 最近30分钟
-- **查询条件**: `memory_usage:>85 OR event:OOM`
+使用告警里的服务名和时间。全量排查时先调用 `list_services()`，再逐个使用 `services` 中返回的服务名。默认检查最近 30 分钟。
 
-**查询示例**:
-```
-地域: ap-guangzhou
-日志主题: system-metrics
-时间范围: [当前时间-30分钟] 到 [当前时间]
-查询语句: memory_usage > 85 OR oom_kill:true
-```
+### 步骤2 查询内存指标
 
-### 步骤3: 查询应用日志
-**工具**: `query_logs`
-**参数要求**:
-- **地域**: `ap-guangzhou`
-- **日志主题**: `application-logs`
-- **查询条件**: `OutOfMemoryError OR GC overhead`
+调用 `query_memory_metrics`，传实际 `service_name` 和 `YYYY-MM-DD HH:MM:SS` 格式的起止时间。关注内存是否持续超过 85% 及异常开始的时间点。
+
+### 步骤3 查询应用日志
+
+调用 `search_topic_by_service_name`，传实际 `service_name` 和 `fuzzy=False`。将返回的 `topic_id` 传给 `search_log`，两个时间参数传已计算好的整数毫秒时间戳。重点检查 OOM、`OutOfMemoryError` 和 GC 日志。没有匹配主题时记录日志缺口，继续分析内存指标。
 
 ### 步骤4: 分析内存使用情况
 从日志中提取：

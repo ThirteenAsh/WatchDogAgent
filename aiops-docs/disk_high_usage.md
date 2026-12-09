@@ -15,32 +15,17 @@
 
 ## 排查步骤
 
-### 步骤1: 获取当前时间
-**工具**: `get_current_time`
-**目的**: 记录告警时间，用于日志查询
+### 步骤1 确定服务和时间范围
 
-### 步骤2: 查询系统磁盘使用情况
-**工具**: `query_logs`
-**参数要求**:
-- **地域**: `ap-guangzhou`
-- **日志主题**: `system-metrics`
-- **时间范围**: 最近30分钟
-- **查询条件**: `disk_usage:>80 OR disk_full:true`
+使用告警里的服务名和时间。全量排查时先调用 `list_services()`，再逐个使用 `services` 中返回的服务名。默认检查最近 30 分钟。
 
-**查询示例**:
-```
-地域: ap-guangzhou
-日志主题: system-metrics
-时间范围: [当前时间-30分钟] 到 [当前时间]
-查询语句: disk_usage > 80 OR filesystem:full
-```
+### 步骤2 查找服务的日志主题
 
-### 步骤3: 查询应用日志
-**工具**: `query_logs`
-**参数要求**:
-- **地域**: `ap-guangzhou`
-- **日志主题**: `application-logs`
-- **查询条件**: `No space left on device OR disk full`
+调用 `search_topic_by_service_name`，传实际 `service_name` 和 `fuzzy=False`。如果没有匹配主题，在报告中说明日志证据缺失。
+
+### 步骤3 查询磁盘相关日志
+
+将返回的 `topic_id` 传给 `search_log`，两个时间参数传已计算好的整数毫秒时间戳。重点检查磁盘使用率异常、`No space left on device` 和 `disk full`。当前监控工具提供 CPU 和内存指标，磁盘使用率应以告警或日志里的数据为准。
 
 ### 步骤4: 分析磁盘占用
 从日志中分析：

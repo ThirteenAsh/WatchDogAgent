@@ -6,6 +6,8 @@
       <excludeFolder url="file://$MODULE_DIR$/logs" />
       <excludeFolder url="file://$MODULE_DIR$/watch_dog_ops_agent.egg-info" />
       <excludeFolder url="file://$MODULE_DIR$/.uv" />
+      <excludeFolder url="file://$MODULE_DIR$/tests" />
+      <excludeFolder url="file://$MODULE_DIR$/uploads" />
     </content>
     <orderEntry type="jdk" jdkName="uv (watch_dog_ops_agent)" jdkType="Python SDK" />
     <orderEntry type="sourceFolder" forTests="false" />
