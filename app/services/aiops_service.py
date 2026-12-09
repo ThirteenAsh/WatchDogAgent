@@ -104,6 +104,7 @@ class AIOpsService:
                 "input": user_input,
                 "plan": [],
                 "past_steps": [],
+                "available_services": None,
                 "response": ""
             }
 

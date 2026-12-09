@@ -45,14 +45,18 @@ planner_prompt = ChatPromptTemplate.from_messages(
                 - 每个步骤应该明确使用哪些工具(如果需要工具的话)来获取信息, 最好能同时提供工具执行所需要的参数
                 - 步骤之间应该有清晰的依赖关系
                 - 步骤描述要具体、可操作
-                - **如果有相关经验文档，请参考其中的方法和步骤制定计划**
+                - 参考经验文档的排查思路。工具名和参数以当前工具列表为准。
+                - 排查范围为所有服务且没有明确的服务名时，调用 list_services()，逐个使用返回的标准服务名。
+                - 查日志时，先用服务名调用 search_topic_by_service_name，再用返回的 topic_id 调用 search_log。search_log 的 start_time 和 end_time 必须是计算好的整数毫秒时间戳。
+                - query_cpu_metrics 和 query_memory_metrics 直接接收服务名和 YYYY-MM-DD HH:MM:SS 格式的时间，日志主题查询为空时仍可执行。
 
-                示例输入："分析当前系统的性能问题"
-                示例输出（假设有对应工具）：
-                步骤1: 使用 get_metrics 工具收集系统的 CPU 和内存使用情况
-                步骤2: 使用 query_logs 工具检查最近的错误日志
-                步骤3: 使用 query_database 工具分析慢查询日志
-                步骤4: 综合以上信息生成性能分析报告
+                示例输入："排查所有服务最近 30 分钟的 CPU、内存和错误日志"
+                示例输出：
+                步骤1: 调用 list_services() 获取标准服务名列表。
+                步骤2: 对列表中的服务分别调用 query_cpu_metrics 和 query_memory_metrics，时间范围为最近 30 分钟。
+                步骤3: 对同一批服务调用 search_topic_by_service_name，已知标准服务名时使用 fuzzy=False。
+                步骤4: 使用步骤3实际返回的 topic_id 调用 search_log。用 get_current_timestamp 获取结束时间，先计算 30 分钟前的开始时间，再传入两个整数毫秒值查询错误日志。无匹配主题时记录日志证据缺失。
+                步骤5: 综合已采集的指标和日志，说明发现及证据缺口。
             """).strip(),
         ),
         ("placeholder", "{messages}"),

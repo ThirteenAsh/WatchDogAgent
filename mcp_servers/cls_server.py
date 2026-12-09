@@ -113,22 +113,7 @@ def get_current_timestamp() -> int:
     Returns:
         int: 当前时间戳（毫秒），例如: 1708012345000
     
-    使用示例:
-        # 获取当前时间
-        current = get_current_timestamp()
-        
-        # 计算15分钟前的时间
-        fifteen_min_ago = current - (15 * 60 * 1000)
-        
-        # 计算1小时前的时间
-        one_hour_ago = current - (60 * 60 * 1000)
-        
-        # 用于搜索最近15分钟的日志
-        search_log(
-            topic_id="topic-001",
-            start_time=fifteen_min_ago,
-            end_time=current
-        )
+    调用 search_log 前先计算时间范围，并把计算好的两个整数填入参数。
     """
     return int(datetime.now().timestamp() * 1000)
 
@@ -209,6 +194,50 @@ def get_topic_info_by_name(topic_name: str, region_code: Optional[str] = None) -
     }
 
 
+# 服务枚举和按服务查主题共用的演示目录。
+SERVICE_TOPICS = [
+    {
+        "topic_id": "topic-001",
+        "topic_name": "数据同步服务日志",
+        "service_name": "data-sync-service",
+        "region_code": "ap-beijing",
+        "create_time": "2024-01-01 10:00:00",
+        "log_count": 0,
+        "description": "数据同步服务的应用日志，包含同步任务执行情况"
+    },
+    {
+        "topic_id": "topic-002",
+        "topic_name": "数据同步服务错误日志",
+        "service_name": "data-sync-service",
+        "region_code": "ap-beijing",
+        "create_time": "2024-01-01 10:00:00",
+        "log_count": 0,
+        "description": "数据同步服务的错误日志"
+    },
+    {
+        "topic_id": "topic-003",
+        "topic_name": "API网关服务日志",
+        "service_name": "api-gateway-service",
+        "region_code": "ap-shanghai",
+        "create_time": "2024-01-01 10:00:00",
+        "log_count": 0,
+        "description": "API网关服务日志"
+    }
+]
+
+
+@mcp.tool()
+@log_tool_call
+def list_services() -> Dict[str, Any]:
+    """列出 CLS 主题目录中已登记的服务，无需查询参数。
+
+    返回 services（去重后的标准服务名列表）和 total（服务数量）。
+    列表中的服务名可直接用于日志主题和监控指标查询的 service_name 参数。
+    """
+    services = sorted({topic["service_name"] for topic in SERVICE_TOPICS})
+    return {"services": services, "total": len(services)}
+
+
 @mcp.tool()
 @log_tool_call
 def search_topic_by_service_name(
@@ -221,7 +250,7 @@ def search_topic_by_service_name(
     此工具用于根据服务名称查找对应的日志主题（topic），便于后续进行日志查询。
     
     Args:
-        service_name: 服务名称（必填）
+        service_name: 服务名称（必填）。查询全部服务时先调用 list_services()，再逐个查询。
             示例: "data-sync-service", "sync", "data-sync"
             说明: 当 fuzzy=True 时，支持部分匹配
         
@@ -263,57 +292,12 @@ def search_topic_by_service_name(
             region_code="ap-beijing"
         )
         
-        # 示例4: 查找后进行日志搜索的完整流程
-        # 步骤1: 根据服务名查找 topic
-        result = search_topic_by_service_name(service_name="data-sync-service")
-        
-        # 步骤2: 获取 topic_id
-        topic_id = result["topics"][0]["topic_id"]  # "topic-001"
-        
-        # 步骤3: 使用 topic_id 查询日志
-        current_ts = get_current_timestamp()
-        start_ts = current_ts - (15 * 60 * 1000)
-        search_log(
-            topic_id=topic_id,
-            start_time=start_ts,
-            end_time=current_ts
-        )
+        # 查日志时，从非空的 topics 列表取实际返回的 topic_id，再调用 search_log。
     """
-    # Mock 主题数据（实际应该从配置或数据库读取）
-    mock_topics = [
-        {
-            "topic_id": "topic-001",
-            "topic_name": "数据同步服务日志",
-            "service_name": "data-sync-service",
-            "region_code": "ap-beijing",
-            "create_time": "2024-01-01 10:00:00",
-            "log_count": 0,
-            "description": "数据同步服务的应用日志，包含同步任务执行情况"
-        },
-        {
-            "topic_id": "topic-002",
-            "topic_name": "数据同步服务错误日志",
-            "service_name": "data-sync-service",
-            "region_code": "ap-beijing",
-            "create_time": "2024-01-01 10:00:00",
-            "log_count": 0,
-            "description": "数据同步服务的错误日志"
-        },
-        {
-            "topic_id": "topic-003",
-            "topic_name": "API网关服务日志",
-            "service_name": "api-gateway-service",
-            "region_code": "ap-shanghai",
-            "create_time": "2024-01-01 10:00:00",
-            "log_count": 0,
-            "description": "API网关服务日志"
-        }
-    ]
-    
     matched_topics = []
     
     # 搜索逻辑
-    for topic in mock_topics:
+    for topic in SERVICE_TOPICS:
         # 地区筛选
         if region_code and topic["region_code"] != region_code:
             continue
@@ -325,11 +309,11 @@ def search_topic_by_service_name(
             # 模糊匹配：服务名包含查询字符串，或查询字符串包含服务名
             if (service_name.lower() in topic_service_name.lower() or 
                 topic_service_name.lower() in service_name.lower()):
-                matched_topics.append(topic)
+                matched_topics.append(topic.copy())
         else:
             # 精确匹配
             if topic_service_name == service_name:
-                matched_topics.append(topic)
+                matched_topics.append(topic.copy())
     
     return {
         "total": len(matched_topics),
@@ -355,23 +339,11 @@ def search_log(
     """基于提供的查询参数搜索日志。
 
     Args:
-        topic_id: 主题ID（必填）
-            示例: "topic-001"
+        topic_id: 主题 ID（必填），取自主题查询的返回值。
         
-        start_time: 开始时间戳，单位为毫秒（必填，int类型）
-            重要: 必须传递整数类型的毫秒时间戳
-            获取方式: 
-            1. 使用 get_current_timestamp() 工具获取当前时间戳
-            2. 计算历史时间: current_timestamp - (分钟数 * 60 * 1000)
-            示例: 
-            - 当前时间: 1708012345000
-            - 15分钟前: 1708012345000 - (15 * 60 * 1000) = 1708011445000
-            - 1小时前: 1708012345000 - (60 * 60 * 1000) = 1708008745000
+        start_time: 已计算的开始时间戳，单位为毫秒（必填，整数）。
         
-        end_time: 结束时间戳，单位为毫秒（必填，int类型）
-            重要: 必须传递整数类型的毫秒时间戳
-            通常使用 get_current_timestamp() 工具获取当前时间作为结束时间
-            示例: 1708012345000
+        end_time: 结束时间戳，单位为毫秒（必填，整数）。可直接使用 get_current_timestamp 返回值。
         
         query: 查询语句（可选，CLS 查询语法）
             示例: "level:ERROR" 或 "message:异常"
@@ -393,20 +365,9 @@ def search_log(
             - took_ms: 查询耗时（毫秒）
             - message: 查询状态消息
     
-    使用示例:
-        # 步骤1: 获取当前时间戳
-        current_ts = get_current_timestamp()  # 返回: 1708012345000
-        
-        # 步骤2: 计算开始时间（15分钟前）
-        start_ts = current_ts - (15 * 60 * 1000)  # 1708011445000
-        
-        # 步骤3: 搜索日志
-        search_log(
-            topic_id="topic-001",
-            start_time=start_ts,     # int类型: 1708011445000
-            end_time=current_ts,     # int类型: 1708012345000
-            limit=100
-        )
+    参数示例（假设主题查询返回 topic-001，时间范围已计算）：
+        {"topic_id": "topic-001", "start_time": 1708011445000, "end_time": 1708012345000, "limit": 100}
+    时间字段必须按 JSON 数字传入，禁止传变量名、表达式或日期字符串。
     """
     # 根据 topic_id 返回不同的结果
     if topic_id == "topic-001":

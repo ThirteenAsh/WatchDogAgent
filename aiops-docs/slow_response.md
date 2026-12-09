@@ -14,40 +14,17 @@
 
 ## 排查步骤
 
-### 步骤1: 获取当前时间
-**工具**: `get_current_time`
-**目的**: 确定告警发生的准确时间
+### 步骤1 确定服务和时间范围
 
-### 步骤2: 查询应用性能日志
-**工具**: `query_logs`
-**参数要求**:
-- **地域**: `ap-guangzhou`
-- **日志主题**: `application-logs`
-- **时间范围**: 最近30分钟
-- **查询条件**: `response_time:>3000 OR slow_query:true`
+使用告警里的服务名和时间。全量排查时先调用 `list_services()`，再逐个使用 `services` 中返回的服务名。默认检查最近 30 分钟。
 
-**查询示例**:
-```
-地域: ap-guangzhou
-日志主题: application-logs
-时间范围: [当前时间-30分钟] 到 [当前时间]
-查询语句: response_time > 3000 AND level:WARN
-```
+### 步骤2 查询应用性能和慢查询日志
 
-### 步骤3: 查询数据库慢查询日志
-**工具**: `query_logs`
-**参数要求**:
-- **地域**: `ap-guangzhou`
-- **日志主题**: `database-slow-query`
-- **时间范围**: 与告警时间一致
-- **查询条件**: `query_time:>1000`
+调用 `search_topic_by_service_name`，传实际 `service_name` 和 `fuzzy=False`。将返回的 `topic_id` 传给 `search_log`，两个时间参数传已计算好的整数毫秒时间戳。关注响应超过 3000 毫秒的请求、超时和慢查询。主题查询返回相关数据库主题时，也查询该主题。
 
-### 步骤4: 查询系统资源使用情况
-**工具**: `query_logs`
-**参数要求**:
-- **地域**: `ap-guangzhou`
-- **日志主题**: `system-metrics`
-- **查询条件**: `cpu_usage OR memory_usage OR disk_io`
+### 步骤3 查询系统资源使用情况
+
+按相同服务名和时间范围调用 `query_cpu_metrics`、`query_memory_metrics`，指标时间使用 `YYYY-MM-DD HH:MM:SS`。没有匹配主题时记录日志缺口，继续查询指标。
 
 ## 常见原因分析
 

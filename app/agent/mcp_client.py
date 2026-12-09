@@ -10,6 +10,8 @@ from langchain_mcp_adapters.interceptors import MCPToolCallRequest
 from mcp.types import CallToolResult, TextContent
 from loguru import logger
 
+from app.core.tracing import record_mcp_result
+
 
 # 全局 MCP 客户端（延迟初始化）
 _mcp_client: Optional[MultiServerMCPClient] = None
@@ -49,7 +51,11 @@ async def retry_interceptor(
                 f"(服务器: {request.server_name}, 第 {attempt + 1}/{max_retries} 次尝试)"
             )
             result = await handler(request)
-            logger.info(f"MCP 工具 {request.name} 调用成功")
+            await record_mcp_result(request, result, attempts=attempt + 1)
+            if getattr(result, "isError", False) or getattr(result, "status", None) == "error":
+                logger.warning(f"MCP 工具 {request.name} 返回工具错误")
+            else:
+                logger.info(f"MCP 工具 {request.name} 调用成功")
             return result
             
         except Exception as e:
@@ -68,6 +74,7 @@ async def retry_interceptor(
     # 所有重试都失败，返回错误结果而不是抛出异常
     error_msg = f"工具 {request.name} 在 {max_retries} 次重试后仍然失败: {str(last_error)}"
     logger.error(error_msg)
+    await record_mcp_result(request, attempts=max_retries, error=last_error)
     return CallToolResult(
         content=[TextContent(type="text", text=error_msg)],
         isError=True

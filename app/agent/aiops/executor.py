@@ -3,8 +3,9 @@ Executor 节点：执行单个步骤
 基于 LangGraph 官方教程实现
 """
 
+import json
 from typing import Dict, Any
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_qwq import ChatQwen
 from langgraph.prebuilt import ToolNode
 from loguru import logger
@@ -13,6 +14,24 @@ from app.config import config
 from app.tools import get_current_time, retrieve_knowledge
 from app.agent.mcp_client import get_mcp_client_with_retry
 from .state import PlanExecuteState
+
+
+def _read_available_services(messages: list[BaseMessage]) -> list[str] | None:
+    for message in reversed(messages):
+        if not isinstance(message, ToolMessage) or message.name != "list_services" or message.status != "success":
+            continue
+        if not isinstance(message.artifact, dict):
+            continue
+
+        result = message.artifact.get("structured_content")
+        if isinstance(result, dict) and set(result) == {"result"}:
+            result = result["result"]
+        if isinstance(result, dict):
+            services = result.get("services")
+            if isinstance(services, list) and all(isinstance(name, str) and name.strip() for name in services):
+                return services
+
+    return None
 
 
 async def executor(state: PlanExecuteState) -> Dict[str, Any]:
@@ -33,6 +52,7 @@ async def executor(state: PlanExecuteState) -> Dict[str, Any]:
     # 取出第一个步骤
     task = plan[0]
     logger.info(f"当前任务: {task}")
+    updates: Dict[str, Any] = {"plan": plan[1:]}
 
     try:
         # 获取本地工具
@@ -60,7 +80,11 @@ async def executor(state: PlanExecuteState) -> Dict[str, Any]:
         # 创建工具节点（自动执行工具调用）
         tool_node = ToolNode(all_tools)
 
-        # 构建消息（只包含当前步骤，避免原始任务干扰）
+        step_prompt = f"请执行以下任务: {task}"
+        if (available_services := state.get("available_services")) is not None:
+            candidates = json.dumps(available_services, ensure_ascii=False)
+            step_prompt += f"\n\nlist_services 返回的服务名候选列表：{candidates}\n请按当前步骤的排查范围使用候选服务名。"
+
         messages = [
             SystemMessage(content="""你是一个能力强大的助手，负责执行具体的任务步骤。
 
@@ -75,7 +99,7 @@ async def executor(state: PlanExecuteState) -> Dict[str, Any]:
 - 不要编造数据，只返回实际获取的信息
 - 执行结果要清晰、准确
 - 专注于当前步骤，不要考虑其他任务"""),
-            HumanMessage(content=f"请执行以下任务: {task}")
+            HumanMessage(content=step_prompt)
         ]
 
         # 第一步：LLM 决定是否调用工具
@@ -88,10 +112,13 @@ async def executor(state: PlanExecuteState) -> Dict[str, Any]:
             
             # 使用 ToolNode 自动执行工具
             messages.append(llm_response)
-            tool_messages = await tool_node.ainvoke({"messages": messages})
+            tool_output = await tool_node.ainvoke({"messages": messages})
+            tool_messages = tool_output["messages"]
+            if (services := _read_available_services(tool_messages)) is not None:
+                updates["available_services"] = services
             
             # 第三步：将工具结果返回给 LLM 生成最终答案
-            messages.extend(tool_messages["messages"])
+            messages.extend(tool_messages)
             final_response = await llm_with_tools.ainvoke(messages)
             result = final_response.content if hasattr(final_response, 'content') else str(final_response)
         else:
@@ -101,15 +128,9 @@ async def executor(state: PlanExecuteState) -> Dict[str, Any]:
 
         logger.info(f"步骤执行完成，结果长度: {len(result)}")
 
-        # 返回更新：移除已执行的步骤，添加执行历史
-        return {
-            "plan": plan[1:],  # 移除第一个步骤
-            "past_steps": [(task, result)],  # 使用 operator.add 追加
-        }
-
     except Exception as e:
         logger.error(f"执行步骤失败: {e}", exc_info=True)
-        return {
-            "plan": plan[1:],
-            "past_steps": [(task, f"执行失败: {str(e)}")],
-        }
+        result = f"执行失败: {e}"
+
+    updates["past_steps"] = [(task, result)]  # LangGraph 使用 operator.add 追加执行历史。
+    return updates

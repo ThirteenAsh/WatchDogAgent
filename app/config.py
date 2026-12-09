@@ -27,8 +27,8 @@ class Settings(BaseSettings):
 
     # DashScope 配置
     dashscope_api_key: str = ""  # 默认空字符串，实际使用需从环境变量加载
-    dashscope_model: str = "qwen3.7-flash-2026-07-15"
-    dashscope_embedding_model: str = "text-embedding-v4"  # v4 支持多种维度（默认 1024）
+    dashscope_model: str = ""
+    dashscope_embedding_model: str = ""
 
     # Milvus 配置
     milvus_host: str = "127.0.0.1"
@@ -41,6 +41,7 @@ class Settings(BaseSettings):
     rag_model: str = "qwen-max"  # 使用快速响应模型，不带扩展思考
 
     langfuse_tracing_enabled: bool = False
+    langfuse_debug_details: bool = False
     langfuse_base_url: str = "http://127.0.0.1:3000"
     langfuse_public_key: str = ""
     langfuse_secret_key: SecretStr = SecretStr("")

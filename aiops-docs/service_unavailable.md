@@ -14,39 +14,17 @@
 
 ## 排查步骤
 
-### 步骤1: 获取当前时间
-**工具**: `get_current_time`
-**目的**: 记录故障发生时间，用于后续分析
+### 步骤1 确定服务和时间范围
 
-### 步骤2: 查询服务状态日志
-**工具**: `query_logs`
-**参数要求**:
-- **地域**: `ap-guangzhou`
-- **日志主题**: `application-logs`
-- **时间范围**: 最近15分钟
-- **查询条件**: `level:ERROR OR level:FATAL OR status:500`
+使用告警里的服务名和时间。全量排查时先调用 `list_services()`，再逐个使用 `services` 中返回的服务名。默认检查最近 15 分钟。
 
-**查询示例**:
-```
-地域: ap-guangzhou
-日志主题: application-logs
-时间范围: [当前时间-15分钟] 到 [当前时间]
-查询语句: (level:ERROR OR level:FATAL) AND service_name:*
-```
+### 步骤2 查询服务状态和系统事件
 
-### 步骤3: 查询系统事件日志
-**工具**: `query_logs`
-**参数要求**:
-- **地域**: `ap-guangzhou`
-- **日志主题**: `system-events`
-- **查询条件**: `event:restart OR event:crash OR event:oom_kill`
+调用 `search_topic_by_service_name`，传实际 `service_name` 和 `fuzzy=False`。将返回的 `topic_id` 传给 `search_log`，两个时间参数传已计算好的整数毫秒时间戳。关注 ERROR、FATAL、HTTP 500、服务重启、崩溃和 OOM 事件。
 
-### 步骤4: 检查依赖服务状态
-**工具**: `query_logs`
-**参数要求**:
-- **地域**: `ap-guangzhou`
-- **日志主题**: `application-logs`
-- **查询条件**: `downstream_service OR database OR redis OR mq`
+### 步骤3 检查依赖和资源异常
+
+在已取得的日志中查找下游服务、数据库、Redis 和消息队列的错误。按需以相同服务名和时间范围调用 `query_cpu_metrics`、`query_memory_metrics`，指标时间使用 `YYYY-MM-DD HH:MM:SS`。没有匹配主题时记录日志缺口，继续查询指标。
 
 ## 常见原因分析
 
