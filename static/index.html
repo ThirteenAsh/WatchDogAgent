@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>WatchDog</title>
     <link rel="icon" type="image/svg+xml" href="/static/openai.svg">
-    <link rel="stylesheet" href="/static/styles.css?v=openai-avatar">
+    <link rel="stylesheet" href="/static/styles.css?v=aiops-history">
     <!-- Markdown 渲染库 -->
     <script src="https://cdn.jsdelivr.net/npm/marked@11.1.1/marked.min.js"></script>
     <!-- 代码高亮库（可选） -->
@@ -104,9 +104,11 @@
                                             </div>
                                         </div>
                                     </div>
-                                    <button class="send-btn-circle" id="sendButton" title="发送">
-                                        <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-                                            <path d="M22 2L11 13M22 2L15 22L11 13M22 2L2 9L11 13" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                                    <button type="button" class="send-btn-circle" id="sendButton" data-action="send" title="发送" aria-label="发送">
+                                        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+                                            <path data-icon="send" d="M22 2L11 13M22 2L15 22L11 13M22 2L2 9L11 13" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                                            <rect data-icon="stop" x="5" y="5" width="14" height="14" rx="2" fill="currentColor"/>
+                                            <path data-icon="resume" d="M8 5.5a1 1 0 0 1 1.5-.9l10 6.5a1 1 0 0 1 0 1.8l-10 6.5a1 1 0 0 1-1.5-.9z" fill="currentColor"/>
                                         </svg>
                                     </button>
                                 </div>
@@ -128,6 +130,6 @@
         </div>
     </div>
 
-    <script src="/static/app.js?v=openai-avatar"></script>
+    <script src="/static/app.js?v=aiops-history"></script>
 </body>
 </html>
