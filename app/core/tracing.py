@@ -27,6 +27,11 @@ _EXPORTED_ATTRIBUTES = frozenset({
     "langfuse.observation.completion_start_time",
     "langfuse.observation.level",
     "langfuse.observation.metadata.outcome",
+    "langfuse.observation.metadata.run_id",
+    "langfuse.observation.metadata.resumed",
+    "langfuse.observation.metadata.mcp_attempts",
+    "langfuse.observation.metadata.mcp_outcome",
+    "langfuse.observation.metadata.mcp_reused",
     "langfuse.observation.model.name",
     "langfuse.observation.type",
     "langfuse.observation.usage_details",
@@ -58,13 +63,21 @@ def _mask_trace_attributes(*, params: MaskOtelSpansParams) -> MaskOtelSpansResul
 
 class _ToolStatusCallback(CallbackHandler):
     def on_custom_event(self, name, data, *, run_id, **kwargs):
-        if name != _MCP_EVENT or not _debug_details_enabled:
+        if name != _MCP_EVENT:
             return
         observation = self._get_parent_observation(run_id)
         if not isinstance(observation, Langfuse):
-            outcome = data["output"]["outcome"]
+            output = data["output"]
+            outcome = output["outcome"]
+            metadata = {
+                "mcp_attempts": output["attempts"],
+                "mcp_outcome": outcome,
+                "mcp_reused": output["reused"],
+            }
+            if _debug_details_enabled:
+                metadata["mcp_debug"] = data
             observation.update(
-                metadata={"mcp_debug": data},
+                metadata=metadata,
                 level="ERROR" if outcome in {"tool_error", "transport_error"} else None,
             )
 
@@ -80,15 +93,24 @@ async def record_mcp_result(
     *,
     attempts: int,
     error: Exception | None = None,
+    outcome: str | None = None,
+    reused: bool = False,
 ) -> None:
-    if _debug_details_enabled:
+    if _debug_details_enabled or outcome is not None:
         try:
             runnable_config = ensure_config()
             callbacks = get_async_callback_manager_for_config(runnable_config)
             if callbacks.parent_run_id and any(isinstance(cb, _ToolStatusCallback) for cb in callbacks.handlers):
+                if _debug_details_enabled:
+                    data = mcp_details(request, result, attempts=attempts, error=error)
+                else:
+                    data = {"output": {"attempts": attempts}}
+                if outcome is not None:
+                    data["output"]["outcome"] = outcome
+                data["output"]["reused"] = reused
                 await adispatch_custom_event(
                     _MCP_EVENT,
-                    mcp_details(request, result, attempts=attempts, error=error),
+                    data,
                     config=runnable_config,
                 )
         except Exception as exc:
@@ -141,13 +163,16 @@ def stop_tracing() -> None:
 
 
 class TracedRun:
-    def __init__(self, name: str, session_id: str) -> None:
-        self.config: RunnableConfig = {"configurable": {"thread_id": session_id}}
+    def __init__(
+        self, name: str, session_id: str, *, run_id: str | None = None, resumed: bool = False,
+    ) -> None:
+        self.config: RunnableConfig = {"configurable": {"thread_id": run_id or session_id}}
         self._span = None
         if _client is not None and random() < config.langfuse_sample_rate:
             try:
                 # An explicit parent works across SSE yields and cancellation without a contextvar.
-                self._span = _client.start_observation(name=name, as_type="span")
+                metadata = {"run_id": run_id, "resumed": resumed} if run_id else None
+                self._span = _client.start_observation(name=name, as_type="span", metadata=metadata)
                 self.config["callbacks"] = [_ToolStatusCallback(
                     public_key=config.langfuse_public_key,
                     trace_context={"trace_id": self._span.trace_id, "parent_span_id": self._span.id},

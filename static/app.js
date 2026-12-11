@@ -5,6 +5,7 @@ class SuperBizAgentApp {
         this.currentMode = 'quick'; // 'quick' 或 'stream'
         this.sessionId = this.generateSessionId();
         this.isStreaming = false;
+        this.aiOpsRun = null;
         this.currentChatHistory = []; // 当前对话的消息历史
         this.chatHistories = this.loadChatHistories(); // 所有历史对话
         this.isCurrentChatFromHistory = false; // 标记当前对话是否是从历史记录加载的
@@ -161,7 +162,7 @@ class SuperBizAgentApp {
         
         // 发送消息
         if (this.sendButton) {
-            this.sendButton.addEventListener('click', () => this.sendMessage());
+            this.sendButton.addEventListener('click', () => this.handleSendButton());
         }
         
         if (this.messageInput) {
@@ -257,6 +258,7 @@ class SuperBizAgentApp {
         
         // 重置标记
         this.isCurrentChatFromHistory = false;
+        this.aiOpsRun = null;
         
         // 清空聊天记录
         if (this.chatMessages) {
@@ -284,7 +286,7 @@ class SuperBizAgentApp {
     
     // 保存当前对话到历史记录（新建）
     saveCurrentChat() {
-        if (this.currentChatHistory.length === 0) {
+        if (this.currentChatHistory.length === 0 && !this.aiOpsRun?.id) {
             return;
         }
         
@@ -300,7 +302,7 @@ class SuperBizAgentApp {
         const firstUserMessage = this.currentChatHistory.find(msg => msg.type === 'user');
         const title = firstUserMessage ? 
             (firstUserMessage.content.substring(0, 30) + (firstUserMessage.content.length > 30 ? '...' : '')) : 
-            '新对话';
+            (this.aiOpsRun?.id ? '运维诊断' : '新对话');
         
         const chatHistory = {
             id: this.sessionId,
@@ -309,6 +311,9 @@ class SuperBizAgentApp {
             createdAt: new Date().toISOString(),
             updatedAt: new Date().toISOString()
         };
+        if (this.aiOpsRun?.id) {
+            chatHistory.diagnosis = { id: this.aiOpsRun.id, progress: [...this.aiOpsRun.progress] };
+        }
         
         // 添加到历史记录列表的开头
         this.chatHistories.unshift(chatHistory);
@@ -324,10 +329,6 @@ class SuperBizAgentApp {
     
     // 更新当前对话的历史记录
     updateCurrentChatHistory() {
-        if (this.currentChatHistory.length === 0) {
-            return;
-        }
-        
         const existingIndex = this.chatHistories.findIndex(h => h.id === this.sessionId);
         if (existingIndex === -1) {
             // 如果不存在，调用保存方法
@@ -338,6 +339,11 @@ class SuperBizAgentApp {
         // 更新现有的历史记录
         const history = this.chatHistories[existingIndex];
         history.messages = [...this.currentChatHistory];
+        if (this.aiOpsRun?.id) {
+            history.diagnosis = { id: this.aiOpsRun.id, progress: [...this.aiOpsRun.progress] };
+        } else {
+            delete history.diagnosis;
+        }
         history.updatedAt = new Date().toISOString();
         
         // 如果标题需要更新（第一条消息改变了）
@@ -421,10 +427,15 @@ class SuperBizAgentApp {
     
     // 加载历史对话
     async loadChatHistory(historyId) {
+        if (this.aiOpsRun?.controller) {
+            this.showNotification('请等待当前操作结束后再切换对话', 'warning');
+            return;
+        }
         const history = this.chatHistories.find(h => h.id === historyId);
         if (!history) {
             return;
         }
+        const previousSessionId = this.sessionId;
         
         // 如果当前有对话内容，且不是同一个对话，先保存
         if (this.currentChatHistory.length > 0 && this.sessionId !== historyId) {
@@ -437,73 +448,73 @@ class SuperBizAgentApp {
             }
         }
         
-        try {
-            // 从后端获取会话历史
-            const response = await fetch(`/api/chat/session/${historyId}`);
-            if (response.ok) {
-                const data = await response.json();
-                const backendHistory = data.history || [];
-                
-                // 更新会话ID
-                this.sessionId = history.id;
-                this.isCurrentChatFromHistory = true;
-                
-                // 清空并重新渲染消息
-                if (this.chatMessages) {
-                    this.chatMessages.innerHTML = '';
-                    
-                    // 如果后端有历史记录，使用后端的
-                    if (backendHistory.length > 0) {
-                        this.currentChatHistory = [];
-                        backendHistory.forEach(msg => {
-                            // 后端返回格式: {role: "user|assistant", content: "...", timestamp: "..."}
-                            const messageType = msg.role === 'user' ? 'user' : 'bot';
-                            this.addMessage(messageType, msg.content, false, false);
-                        });
-                    } else {
-                        // 否则使用localStorage的历史记录
-                        this.currentChatHistory = [...history.messages];
-                        history.messages.forEach(msg => {
-                            this.addMessage(msg.type, msg.content, false, false);
-                        });
+        let messages = history.messages;
+        let recovered = false;
+        if (!history.diagnosis && !messages.some(msg => Array.isArray(msg.diagnosisSteps))) {
+            try {
+                if (history.title === '运维诊断' || messages[0]?.type === 'assistant') {
+                    // 旧版诊断只在浏览器保存了报告正文，执行步骤仍在服务端的诊断记录中。
+                    const response = await fetch(`/api/aiops/session/${encodeURIComponent(history.id)}`);
+                    if (response.ok) {
+                        const diagnosis = await response.json();
+                        const index = messages.findIndex(msg => msg.type === 'assistant' && msg.content === diagnosis.report);
+                        if (index !== -1 && Array.isArray(diagnosis.steps)) {
+                            messages = [...messages];
+                            messages[index] = { ...messages[index], diagnosisSteps: diagnosis.steps };
+                            recovered = true;
+                        }
+                    }
+                } else {
+                    const response = await fetch(`/api/chat/session/${encodeURIComponent(history.id)}`);
+                    const data = response.ok ? await response.json() : null;
+                    if (data?.history?.length) {
+                        messages = data.history.map(msg => ({
+                            type: msg.role === 'user' ? 'user' : 'assistant',
+                            content: msg.content,
+                            timestamp: msg.timestamp,
+                        }));
                     }
                 }
-            } else {
-                // 如果后端请求失败，使用localStorage的历史记录
-                console.warn('从后端加载历史失败，使用本地缓存');
-                this.sessionId = history.id;
-                this.currentChatHistory = [...history.messages];
-                this.isCurrentChatFromHistory = true;
-                
-                if (this.chatMessages) {
-                    this.chatMessages.innerHTML = '';
-                    history.messages.forEach(msg => {
-                        this.addMessage(msg.type, msg.content, false, false);
-                    });
-                }
+            } catch (error) {
+                console.error('加载会话历史失败:', error);
             }
-        } catch (error) {
-            console.error('加载会话历史失败:', error);
-            // 出错时使用localStorage的历史记录
-            this.sessionId = history.id;
-            this.currentChatHistory = [...history.messages];
-            this.isCurrentChatFromHistory = true;
-            
-            if (this.chatMessages) {
-                this.chatMessages.innerHTML = '';
-                history.messages.forEach(msg => {
-                    this.addMessage(msg.type, msg.content, false, false);
-                });
+        }
+
+        if (this.aiOpsRun?.controller || this.sessionId !== previousSessionId) return;
+        if (recovered) {
+            history.messages = messages;
+            this.saveChatHistories();
+        }
+
+        this.sessionId = history.id;
+        this.isCurrentChatFromHistory = true;
+        this.currentChatHistory = [...messages];
+        if (this.chatMessages) {
+            this.chatMessages.replaceChildren();
+            for (const msg of messages) {
+                const message = this.addMessage(msg.type, msg.content, false, false);
+                this.renderAIOpsDetails(message, msg.diagnosisSteps);
             }
         }
         
         // 更新UI
+        this.aiOpsRun = null;
+        if (history.diagnosis) {
+            this.aiOpsRun = {
+                id: history.diagnosis.id,
+                progress: [...history.diagnosis.progress],
+                message: this.addLoadingMessage('诊断已中断'),
+            };
+            this.showAIOpsProgress(this.aiOpsRun, '诊断已中断，点击 ▶ 继续运行。');
+        }
+        this.updateUI();
         this.checkAndSetCentered();
         this.renderChatHistory();
     }
     
     // 删除历史对话
     async deleteChatHistory(historyId) {
+        if (this.aiOpsRun?.controller && this.sessionId === historyId) return;
         try {
             // 调用后端API清空会话
             const response = await fetch('/api/chat/clear', {
@@ -523,6 +534,7 @@ class SuperBizAgentApp {
             const result = await response.json();
             
             if (result.status === 'success') {
+                if (this.aiOpsRun?.controller && this.sessionId === historyId) return;
                 // 从本地存储中删除
                 this.chatHistories = this.chatHistories.filter(h => h.id !== historyId);
                 this.saveChatHistories();
@@ -530,11 +542,13 @@ class SuperBizAgentApp {
                 
                 // 如果删除的是当前对话，清空当前对话
                 if (this.sessionId === historyId) {
+                    this.aiOpsRun = null;
                     this.currentChatHistory = [];
                     if (this.chatMessages) {
                         this.chatMessages.innerHTML = '';
                     }
                     this.sessionId = this.generateSessionId();
+                    this.updateUI();
                     this.checkAndSetCentered();
                 }
                 
@@ -609,15 +623,36 @@ class SuperBizAgentApp {
         });
         
         // 更新发送按钮状态
+        const run = this.aiOpsRun;
         if (this.sendButton) {
-            this.sendButton.disabled = this.isStreaming;
+            const action = run ? (run.controller ? 'stop' : 'resume') : 'send';
+            const labels = { send: '发送', stop: '终止请求', resume: '继续运行' };
+            const label = run?.stopRequested ? '正在终止' : labels[action];
+            this.sendButton.dataset.action = action;
+            this.sendButton.title = label;
+            this.sendButton.setAttribute('aria-label', label);
+            this.sendButton.disabled = run ? Boolean(run.stopRequested) : this.isStreaming;
         }
         
         // 更新输入框状态
         if (this.messageInput) {
-            this.messageInput.disabled = this.isStreaming;
-            this.messageInput.placeholder = '问问智能OnCall助手';
+            this.messageInput.disabled = this.isStreaming || Boolean(run);
+            this.messageInput.placeholder = run
+                ? (run.controller ? '运维诊断运行中' : '诊断已中断，点击右侧按钮继续')
+                : '问问智能OnCall助手';
         }
+    }
+
+    handleSendButton() {
+        const run = this.aiOpsRun;
+        if (!run) return this.sendMessage();
+        if (!run.controller) return this.runAIOps(run);
+        if (run.stopRequested) return;
+        run.stopRequested = true;
+        this.updateUI();
+        this.showAIOpsProgress(run, '正在终止请求…');
+        // The run ID arrives after the server has saved the diagnosis.
+        if (run.id) run.controller.abort();
     }
 
     // 生成随机会话ID
@@ -1165,398 +1200,160 @@ class SuperBizAgentApp {
         return Math.round(bytes / Math.pow(k, i) * 100) / 100 + ' ' + sizes[i];
     }
 
+
     // 发送智能运维请求（SSE 流式模式）
-    async sendAIOpsRequest(loadingMessageElement) {
+    async sendAIOpsRequest(run) {
+        const endpoint = run.id ? "/aiops/" + encodeURIComponent(run.id) + "/resume" : "/aiops";
+        const signal = run.controller.signal;
+        const response = await fetch(this.apiBaseUrl + endpoint, {
+            method: 'POST',
+            headers: run.id ? undefined : { 'Content-Type': 'application/json' },
+            body: run.id ? undefined : JSON.stringify({ session_id: this.sessionId }),
+            signal,
+        });
+        if (!response.ok || !response.body) {
+            throw new Error('诊断请求失败（HTTP ' + response.status + '）');
+        }
+
+        // The diagnosis API sends one JSON object per SSE data line.
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let pending = '';
         try {
-            const response = await fetch(`${this.apiBaseUrl}/aiops`, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                },
-                body: JSON.stringify({
-                    session_id: this.sessionId
-                })
-            });
-
-            if (!response.ok) {
-                throw new Error(`HTTP错误: ${response.status}`);
-            }
-
-            let fullResponse = '';
-
-            // 处理 SSE 流式响应
-            const reader = response.body.getReader();
-            const decoder = new TextDecoder();
-            let buffer = '';
-            let currentEvent = 'message'; // 默认事件类型为 message
-
-            try {
-                while (true) {
-                    const { done, value } = await reader.read();
-                    
-                    if (done) {
-                        // 流结束，更新最终内容
-                        if (fullResponse) {
-                            console.log('AI Ops 流结束，更新最终内容，长度:', fullResponse.length);
-                            this.updateAIOpsMessage(loadingMessageElement, fullResponse, []);
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) throw new Error('诊断连接提前关闭');
+                pending += decoder.decode(value, { stream: true });
+                const lines = pending.split('\n');
+                pending = lines.pop();
+                for (const line of lines) {
+                    if (!line.startsWith('data:')) continue;
+                    const event = JSON.parse(line.slice(5).trim());
+                    let status = event.message;
+                    if (event.stage === 'run_started' || event.stage === 'run_resumed') {
+                        run.id = event.run_id;
+                        if (event.stage === 'run_started') {
+                            status = '正在制定执行计划…';
+                            this.updateCurrentChatHistory();
+                            this.renderChatHistory();
                         }
-                        break;
-                    }
-
-                    // 解码数据并添加到缓冲区
-                    buffer += decoder.decode(value, { stream: true });
-                    
-                    // 按行分割处理
-                    const lines = buffer.split('\n');
-                    // 保留最后一行（可能不完整）
-                    buffer = lines.pop() || '';
-                    
-                    for (const line of lines) {
-                        if (line.trim() === '') continue;
-                        
-                        console.log('[AI Ops SSE] 收到行:', line);
-                        
-                        // 解析 SSE 格式
-                        if (line.startsWith('id:')) {
-                            continue;
-                        } else if (line.startsWith('event:')) {
-                            currentEvent = line.substring(6).trim();
-                            console.log('[AI Ops SSE] 事件类型:', currentEvent);
-                            continue;
-                        } else if (line.startsWith('data:')) {
-                            const rawData = line.substring(5).trim();
-                            console.log('[AI Ops SSE] 数据:', rawData, ', currentEvent:', currentEvent);
-                            
-                            // 解析可能包含多个JSON对象的数据
-                            const processJsonMessages = (data) => {
-                                const jsonPattern = /\{"type"\s*:\s*"[^"]+"\s*,\s*"data"\s*:\s*(?:"[^"]*"|null)\}/g;
-                                const matches = data.match(jsonPattern);
-                                
-                                if (matches && matches.length > 0) {
-                                    console.log('[AI Ops SSE] 匹配到', matches.length, '个JSON对象');
-                                    for (const jsonStr of matches) {
-                                        try {
-                                            const sseMessage = JSON.parse(jsonStr);
-                                            if (sseMessage.type === 'content') {
-                                                fullResponse += sseMessage.data || '';
-                                            } else if (sseMessage.type === 'plan') {
-                                                // 处理计划创建事件
-                                                const planText = `\n\n## 📋 执行计划\n${sseMessage.message}\n\n`;
-                                                fullResponse += planText;
-                                            } else if (sseMessage.type === 'step_complete') {
-                                                // 处理步骤完成事件
-                                                const stepText = `\n✅ ${sseMessage.message}\n`;
-                                                fullResponse += stepText;
-                                            } else if (sseMessage.type === 'status') {
-                                                // 处理状态更新事件
-                                                const statusText = `\n⏳ ${sseMessage.message}\n`;
-                                                fullResponse += statusText;
-                                            } else if (sseMessage.type === 'report') {
-                                                // 处理最终报告事件 - 流式输出
-                                                console.log('AI Ops 最终报告生成');
-                                                const reportText = `\n\n## 🎯 诊断报告\n\n${sseMessage.report || ''}\n`;
-                                                fullResponse += reportText;
-                                            } else if (sseMessage.type === 'complete') {
-                                                // 处理完成事件
-                                                console.log('AI Ops 诊断完成');
-                                                if (sseMessage.response) {
-                                                    fullResponse += `\n\n${sseMessage.response}`;
-                                                }
-                                                this.updateAIOpsMessage(loadingMessageElement, fullResponse, []);
-                                                return true;
-                                            } else if (sseMessage.type === 'done') {
-                                                console.log('AI Ops 流完成，最终内容长度:', fullResponse.length);
-                                                this.updateAIOpsMessage(loadingMessageElement, fullResponse, []);
-                                                return true;
-                                            } else if (sseMessage.type === 'error') {
-                                                throw new Error(sseMessage.data || sseMessage.message || '智能运维分析失败');
-                                            }
-                                        } catch (e) {
-                                            if (e.message.includes('智能运维')) throw e;
-                                            console.log('[AI Ops SSE] 单个JSON解析失败:', jsonStr);
-                                        }
-                                    }
-                                    if (loadingMessageElement) {
-                                        this.updateAIOpsStreamContent(loadingMessageElement, fullResponse);
-                                    }
-                                    return false;
-                                }
-                                return null;
-                            };
-                            
-                            const result = processJsonMessages(rawData);
-                            if (result === true) {
-                                return; // 流结束
-                            } else if (result === null) {
-                                // 没有匹配到多个JSON，尝试单个JSON解析
-                                try {
-                                    const sseMessage = JSON.parse(rawData);
-                                    if (sseMessage && sseMessage.type) {
-                                        if (sseMessage.type === 'content') {
-                                            fullResponse += sseMessage.data || '';
-                                            if (loadingMessageElement) {
-                                                this.updateAIOpsStreamContent(loadingMessageElement, fullResponse);
-                                            }
-                                        } else if (sseMessage.type === 'plan') {
-                                            // 处理计划创建事件
-                                            const planText = `\n\n## 📋 执行计划\n${sseMessage.message}\n\n`;
-                                            fullResponse += planText;
-                                            if (loadingMessageElement) {
-                                                this.updateAIOpsStreamContent(loadingMessageElement, fullResponse);
-                                            }
-                                        } else if (sseMessage.type === 'step_complete') {
-                                            // 处理步骤完成事件
-                                            const stepText = `\n✅ ${sseMessage.message}\n`;
-                                            fullResponse += stepText;
-                                            if (loadingMessageElement) {
-                                                this.updateAIOpsStreamContent(loadingMessageElement, fullResponse);
-                                            }
-                                        } else if (sseMessage.type === 'status') {
-                                            // 处理状态更新事件
-                                            const statusText = `\n⏳ ${sseMessage.message}\n`;
-                                            fullResponse += statusText;
-                                            if (loadingMessageElement) {
-                                                this.updateAIOpsStreamContent(loadingMessageElement, fullResponse);
-                                            }
-                                        } else if (sseMessage.type === 'report') {
-                                            // 处理最终报告事件 - 这是关键！
-                                            console.log('AI Ops 最终报告生成，流式输出中...');
-                                            const reportText = `\n\n## 🎯 诊断报告\n\n${sseMessage.report || ''}\n`;
-                                            fullResponse += reportText;
-                                            if (loadingMessageElement) {
-                                                this.updateAIOpsStreamContent(loadingMessageElement, fullResponse);
-                                            }
-                                        } else if (sseMessage.type === 'complete') {
-                                            // 处理完成事件
-                                            console.log('AI Ops 诊断完成，最终内容长度:', fullResponse.length);
-                                            if (sseMessage.response) {
-                                                fullResponse += `\n\n${sseMessage.response}`;
-                                            }
-                                            // 使用最终的完整内容更新消息
-                                            this.updateAIOpsMessage(loadingMessageElement, fullResponse, []);
-                                            return;
-                                        } else if (sseMessage.type === 'done') {
-                                            console.log('AI Ops 流完成，最终内容长度:', fullResponse.length);
-                                            this.updateAIOpsMessage(loadingMessageElement, fullResponse, []);
-                                            return;
-                                        } else if (sseMessage.type === 'error') {
-                                            throw new Error(sseMessage.data || sseMessage.message || '智能运维分析失败');
-                                        }
-                                    } else {
-                                        fullResponse += rawData;
-                                        if (loadingMessageElement) {
-                                            this.updateAIOpsStreamContent(loadingMessageElement, fullResponse);
-                                        }
-                                    }
-                                } catch (e) {
-                                    if (e.message.includes('智能运维')) throw e;
-                                    // 非 JSON 格式，直接追加原始数据
-                                    fullResponse += rawData;
-                                    if (loadingMessageElement) {
-                                        this.updateAIOpsStreamContent(loadingMessageElement, fullResponse);
-                                    }
-                                }
-                            }
+                        if (run.stopRequested) {
+                            run.controller.abort();
+                            signal.throwIfAborted();
                         }
                     }
+                    if (event.type === 'complete' || event.type === 'error') return event;
+                    const isProgress = event.type === 'plan' || event.type === 'step_complete';
+                    if (isProgress) {
+                        const step = event.current_step ? ' · ' + event.current_step : '';
+                        run.progress.push(event.message + step);
+                        status = '诊断进行中…';
+                    }
+                    this.showAIOpsProgress(run, status);
                 }
-            } finally {
-                reader.releaseLock();
             }
-        } catch (error) {
-            throw error;
+        } finally {
+            // EOF, abort, and terminal SSE events all release the response reader.
+            if (!signal.aborted) await reader.cancel().catch(() => {});
+            reader.releaseLock();
         }
     }
 
-    // 更新智能运维流式内容（实时显示）
-    updateAIOpsStreamContent(messageElement, content) {
-        if (!messageElement) return;
-        
-        // 添加 aiops-message 类
-        messageElement.classList.add('aiops-message');
-        
-        const messageContentWrapper = messageElement.querySelector('.message-content-wrapper');
-        if (messageContentWrapper) {
-            let messageContent = messageContentWrapper.querySelector('.message-content');
-            if (!messageContent) {
-                messageContent = document.createElement('div');
-                messageContent.className = 'message-content';
-                messageContentWrapper.appendChild(messageContent);
-            }
-            // 流式显示时使用纯文本
-            messageContent.textContent = content;
-            this.scrollToBottom();
-        }
-    }
+    showAIOpsProgress(run, status = '') {
+        const messageContent = run.message?.querySelector('.message-content');
+        if (!messageContent) return;
 
-    // 更新智能运维消息（带折叠详情）
-    updateAIOpsMessage(messageElement, response, details) {
-        console.log('updateAIOpsMessage 被调用');
-        console.log('messageElement:', messageElement);
-        console.log('response:', response);
-        console.log('response length:', response ? response.length : 0);
-        console.log('details:', details);
-        
-        if (!messageElement) {
-            // 如果没有传入消息元素，则创建新消息
-            console.log('messageElement 为空，创建新消息');
-            return this.addAIOpsMessage(response, details);
-        }
-
-        // 添加aiops-message类
-        messageElement.classList.add('aiops-message');
-
-        // 获取消息内容包装器
-        const messageContentWrapper = messageElement.querySelector('.message-content-wrapper');
-        if (!messageContentWrapper) {
-            console.error('未找到 message-content-wrapper');
-            return;
-        }
-
-        // 清空现有内容（保留消息内容容器）
-        const messageContent = messageContentWrapper.querySelector('.message-content');
-        if (!messageContent) {
-            console.error('未找到 message-content');
-            return;
-        }
-
-        // 移除加载动画相关的类和内容
+        run.message.classList.add('aiops-message');
         messageContent.classList.remove('loading-message-content');
-        messageContent.textContent = '';
-        
-        // 移除加载图标（如果存在）
-        const loadingIcon = messageContent.querySelector('.loading-spinner-icon');
-        if (loadingIcon) {
-            loadingIcon.remove();
+        let panel = messageContent.querySelector('.aiops-progress');
+        if (!panel) {
+            panel = document.createElement('div');
+            panel.className = 'aiops-progress';
+
+            const steps = document.createElement('ul');
+            steps.className = 'aiops-progress-list';
+            const statusLine = document.createElement('div');
+            statusLine.className = 'aiops-progress-status';
+            statusLine.setAttribute('role', 'status');
+            panel.append(steps, statusLine);
+            messageContent.replaceChildren(panel);
         }
 
-        // 详情部分（可折叠）- 先显示
-        if (details && details.length > 0) {
-            // 检查是否已存在详情容器
-            let detailsContainer = messageElement.querySelector('.aiops-details');
-            if (!detailsContainer) {
-                detailsContainer = document.createElement('div');
-                detailsContainer.className = 'aiops-details';
-                messageContentWrapper.insertBefore(detailsContainer, messageContent);
-            } else {
-                // 清空现有详情
-                detailsContainer.innerHTML = '';
+        const steps = panel.querySelector('.aiops-progress-list');
+        for (const entry of run.progress.slice(steps.children.length)) {
+            const item = document.createElement('li');
+            const separator = entry.indexOf(' · ');
+            const label = document.createElement('strong');
+            label.textContent = separator === -1 ? entry : entry.slice(0, separator);
+            item.append(label);
+            if (separator !== -1) {
+                const description = document.createElement('div');
+                description.textContent = entry.slice(separator + ' · '.length);
+                item.append(description);
             }
-
-            const detailsToggle = document.createElement('div');
-            detailsToggle.className = 'details-toggle';
-            detailsToggle.innerHTML = `
-                <svg class="toggle-icon" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-                    <path d="M9 18L15 12L9 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-                </svg>
-                <span>查看详细步骤 (${details.length}条)</span>
-            `;
-
-            const detailsContent = document.createElement('div');
-            detailsContent.className = 'details-content';
-            
-            details.forEach((detail, index) => {
-                const detailItem = document.createElement('div');
-                detailItem.className = 'detail-item';
-                detailItem.innerHTML = `<strong>步骤 ${index + 1}:</strong> ${this.escapeHtml(detail)}`;
-                detailsContent.appendChild(detailItem);
-            });
-
-            // 点击切换折叠状态
-            detailsToggle.addEventListener('click', () => {
-                detailsContent.classList.toggle('expanded');
-                detailsToggle.classList.toggle('expanded');
-            });
-
-            detailsContainer.appendChild(detailsToggle);
-            detailsContainer.appendChild(detailsContent);
+            steps.append(item);
         }
 
-        // 更新主要响应内容（使用Markdown渲染）
-        console.log('开始渲染 Markdown');
-        const renderedHtml = this.renderMarkdown(response);
-        console.log('Markdown 渲染完成，HTML 长度:', renderedHtml ? renderedHtml.length : 0);
-        messageContent.innerHTML = renderedHtml;
-        console.log('innerHTML 已设置');
-        // 高亮代码块
+        const statusLine = panel.querySelector('.aiops-progress-status');
+        if (statusLine.textContent !== status) statusLine.textContent = status;
+        this.scrollToBottom();
+    }
+
+    // 更新已完成的诊断消息并保存可重新渲染的报告。
+    updateAIOpsMessage(messageElement, response, details) {
+        const messageContent = messageElement.querySelector('.message-content');
+        messageContent.classList.remove('loading-message-content');
+        messageContent.innerHTML = this.renderMarkdown(response);
         this.highlightCodeBlocks(messageContent);
-        console.log('代码块高亮完成');
-        
-        // 保存到历史记录
+        this.renderAIOpsDetails(messageElement, details);
+
         this.currentChatHistory.push({
             type: 'assistant',
             content: response,
-            timestamp: new Date().toISOString()
+            timestamp: new Date().toISOString(),
+            diagnosisSteps: [...details],
         });
-        
         this.scrollToBottom();
-        return messageElement;
     }
 
-    // 添加智能运维消息（带折叠详情）- 保留用于兼容性
-    addAIOpsMessage(response, details) {
-        const messageDiv = document.createElement('div');
-        messageDiv.className = 'message assistant aiops-message';
+    renderAIOpsDetails(message, details) {
+        if (!details?.length) return;
 
-        // 添加头像图标
-        const messageAvatar = document.createElement('div');
-        messageAvatar.className = 'message-avatar';
-        messageDiv.appendChild(messageAvatar);
+        message.classList.add('aiops-message');
+        const container = document.createElement('div');
+        container.className = 'aiops-details';
 
-        // 创建消息内容包装器
-        const messageContentWrapper = document.createElement('div');
-        messageContentWrapper.className = 'message-content-wrapper';
+        const toggle = document.createElement('button');
+        toggle.type = 'button';
+        toggle.className = 'details-toggle';
+        toggle.setAttribute('aria-expanded', 'false');
+        toggle.innerHTML = `
+            <svg class="toggle-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path d="M9 18L15 12L9 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span>查看详细步骤 (${details.length}条)</span>
+        `;
 
-        // 详情部分（可折叠）- 先显示
-        if (details && details.length > 0) {
-            const detailsContainer = document.createElement('div');
-            detailsContainer.className = 'aiops-details';
+        const content = document.createElement('div');
+        content.className = 'details-content';
+        details.forEach((detail, index) => {
+            const item = document.createElement('div');
+            item.className = 'detail-item';
+            const label = document.createElement('strong');
+            label.textContent = `步骤 ${index + 1}：`;
+            item.append(label, detail);
+            content.appendChild(item);
+        });
 
-            const detailsToggle = document.createElement('div');
-            detailsToggle.className = 'details-toggle';
-            detailsToggle.innerHTML = `
-                <svg class="toggle-icon" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-                    <path d="M9 18L15 12L9 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-                </svg>
-                <span>查看详细步骤 (${details.length}条)</span>
-            `;
+        toggle.addEventListener('click', () => {
+            const expanded = content.classList.toggle('expanded');
+            toggle.classList.toggle('expanded', expanded);
+            toggle.setAttribute('aria-expanded', String(expanded));
+        });
 
-            const detailsContent = document.createElement('div');
-            detailsContent.className = 'details-content';
-            
-            details.forEach((detail, index) => {
-                const detailItem = document.createElement('div');
-                detailItem.className = 'detail-item';
-                detailItem.innerHTML = `<strong>步骤 ${index + 1}:</strong> ${this.escapeHtml(detail)}`;
-                detailsContent.appendChild(detailItem);
-            });
-
-            // 点击切换折叠状态
-            detailsToggle.addEventListener('click', () => {
-                detailsContent.classList.toggle('expanded');
-                detailsToggle.classList.toggle('expanded');
-            });
-
-            detailsContainer.appendChild(detailsToggle);
-            detailsContainer.appendChild(detailsContent);
-            messageContentWrapper.appendChild(detailsContainer);
-        }
-
-        // 主要响应内容 - 后显示（使用Markdown渲染）
-        const messageContent = document.createElement('div');
-        messageContent.className = 'message-content';
-        messageContent.innerHTML = this.renderMarkdown(response);
-        // 高亮代码块
-        this.highlightCodeBlocks(messageContent);
-        messageContentWrapper.appendChild(messageContent);
-        messageDiv.appendChild(messageContentWrapper);
-        
-        if (this.chatMessages) {
-            this.chatMessages.appendChild(messageDiv);
-            this.scrollToBottom();
-        }
-
-        return messageDiv;
+        container.append(toggle, content);
+        const wrapper = message.querySelector('.message-content-wrapper');
+        wrapper.prepend(container);
     }
 
     // HTML转义
@@ -1566,39 +1363,59 @@ class SuperBizAgentApp {
         return div.innerHTML;
     }
 
-    // 触发智能运维（点击智能运维按钮时直接调用）
+    // 触发智能运维
     async triggerAIOps() {
         if (this.isStreaming) {
             this.showNotification('请等待当前操作完成', 'warning');
             return;
         }
 
-        // 新建对话
         this.newChat();
-        
-        // 添加"分析中..."的消息（带旋转动画）
-        const loadingMessage = this.addLoadingMessage('分析中...');
-        this.currentAIOpsMessage = loadingMessage; // 保存消息引用用于后续更新
-        
-        // 设置发送状态
+        const run = { id: null, progress: [], message: this.addLoadingMessage('正在制定执行计划…') };
+        this.aiOpsRun = run;
+        await this.runAIOps(run);
+    }
+
+    async runAIOps(run) {
+        const resuming = Boolean(run.id);
+        const controller = new AbortController();
+        run.controller = controller;
         this.isStreaming = true;
         this.updateUI();
+        if (resuming) this.showAIOpsProgress(run, '正在继续诊断…');
 
         try {
-            await this.sendAIOpsRequest(loadingMessage);
+            let event = await this.sendAIOpsRequest(run);
+            // The previous SSE request may still be releasing the server-side run lock.
+            for (let retry = 0; resuming && event.code === 'run_in_progress' && retry < 5; retry += 1) {
+                this.showAIOpsProgress(run, '正在等待上次请求结束…');
+                await new Promise(resolve => setTimeout(resolve, 400));
+                controller.signal.throwIfAborted();
+                event = await this.sendAIOpsRequest(run);
+            }
+
+            if (event.type === 'complete') {
+                this.aiOpsRun = null;
+                this.updateAIOpsMessage(run.message, event.diagnosis?.report || '诊断已完成。', run.progress);
+            } else {
+                if (event.code === 'run_not_found') run.id = null;
+                throw new Error(event.message || '诊断失败');
+            }
         } catch (error) {
-            console.error('智能运维分析失败:', error);
-            // 更新消息为错误信息
-            if (loadingMessage) {
-                const messageContent = loadingMessage.querySelector('.message-content');
-                if (messageContent) {
-                    messageContent.textContent = '抱歉，智能运维分析时出现错误：' + error.message;
-                }
+            if (run.id) {
+                const reason = controller.signal.aborted ? '请求已终止' : error.message;
+                this.showAIOpsProgress(run, reason + '。点击 ▶ 继续运行。');
+            } else {
+                this.aiOpsRun = null;
+                this.showAIOpsProgress(run, '诊断失败 · ' + error.message);
             }
         } finally {
+            run.controller = null;
+            run.stopRequested = false;
             this.isStreaming = false;
-            this.currentAIOpsMessage = null;
             this.updateUI();
+            this.updateCurrentChatHistory();
+            this.renderChatHistory();
         }
     }
 

@@ -4,15 +4,20 @@ Executor 节点：执行单个步骤
 """
 
 import json
-from typing import Dict, Any
+from typing import Any
+
+import aiosqlite
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_qwq import ChatQwen
 from langgraph.prebuilt import ToolNode
+from langgraph.runtime import Runtime
 from loguru import logger
 
+from app.agent.mcp_client import get_mcp_client
 from app.config import config
 from app.tools import get_current_time, retrieve_knowledge
-from app.agent.mcp_client import get_mcp_client_with_retry
+
+from .runtime import DiagnosisRuntime
 from .state import PlanExecuteState
 
 
@@ -34,10 +39,10 @@ def _read_available_services(messages: list[BaseMessage]) -> list[str] | None:
     return None
 
 
-async def executor(state: PlanExecuteState) -> Dict[str, Any]:
+async def executor(state: PlanExecuteState, runtime: Runtime[DiagnosisRuntime]) -> dict[str, Any]:
     """
     执行节点：执行计划中的下一个步骤
-    
+
     使用 LangGraph 的 ToolNode 自动处理工具调用
     """
     logger.info("=== Executor：执行步骤 ===")
@@ -52,7 +57,7 @@ async def executor(state: PlanExecuteState) -> Dict[str, Any]:
     # 取出第一个步骤
     task = plan[0]
     logger.info(f"当前任务: {task}")
-    updates: Dict[str, Any] = {"plan": plan[1:]}
+    updates: dict[str, Any] = {"plan": plan[1:]}
 
     try:
         # 获取本地工具
@@ -62,7 +67,9 @@ async def executor(state: PlanExecuteState) -> Dict[str, Any]:
         ]
 
         # 获取 MCP 工具
-        mcp_client = await get_mcp_client_with_retry()
+        mcp_client = await get_mcp_client(
+            tool_interceptors=[runtime.context.call], force_new=True,
+        )
         mcp_tools = await mcp_client.get_tools()
         logger.info(f"可用工具数量: 本地 {len(local_tools)} + MCP {len(mcp_tools)}")
 
@@ -80,7 +87,7 @@ async def executor(state: PlanExecuteState) -> Dict[str, Any]:
         # 创建工具节点（自动执行工具调用）
         tool_node = ToolNode(all_tools)
 
-        step_prompt = f"请执行以下任务: {task}"
+        step_prompt = f"请执行以下任务: {task}\n\n{runtime.context.time_reference}"
         if (available_services := state.get("available_services")) is not None:
             candidates = json.dumps(available_services, ensure_ascii=False)
             step_prompt += f"\n\nlist_services 返回的服务名候选列表：{candidates}\n请按当前步骤的排查范围使用候选服务名。"
@@ -109,18 +116,24 @@ async def executor(state: PlanExecuteState) -> Dict[str, Any]:
         # 第二步：如果有工具调用，执行工具
         if hasattr(llm_response, "tool_calls") and llm_response.tool_calls:
             logger.info(f"检测到 {len(llm_response.tool_calls)} 个工具调用")
-            
+
             # 使用 ToolNode 自动执行工具
             messages.append(llm_response)
             tool_output = await tool_node.ainvoke({"messages": messages})
             tool_messages = tool_output["messages"]
             if (services := _read_available_services(tool_messages)) is not None:
                 updates["available_services"] = services
-            
+
             # 第三步：将工具结果返回给 LLM 生成最终答案
             messages.extend(tool_messages)
             final_response = await llm_with_tools.ainvoke(messages)
             result = final_response.content if hasattr(final_response, 'content') else str(final_response)
+            failures = [
+                f"{message.name}: {message.content}" for message in tool_messages
+                if isinstance(message, ToolMessage) and message.status == "error"
+            ]
+            if failures:
+                result = "工具调用失败\n" + "\n".join(failures) + f"\n\n{result}"
         else:
             # 没有工具调用，直接使用 LLM 的输出
             logger.info("LLM 未调用工具，直接返回结果")
@@ -128,9 +141,12 @@ async def executor(state: PlanExecuteState) -> Dict[str, Any]:
 
         logger.info(f"步骤执行完成，结果长度: {len(result)}")
 
+    except aiosqlite.Error:
+        # Save failures interrupt the node so it can be resumed after storage recovers.
+        raise
     except Exception as e:
         logger.error(f"执行步骤失败: {e}", exc_info=True)
         result = f"执行失败: {e}"
 
-    updates["past_steps"] = [(task, result)]  # LangGraph 使用 operator.add 追加执行历史。
+    updates["past_steps"] = [(task, str(result))]  # LangGraph 使用 operator.add 追加执行历史。
     return updates

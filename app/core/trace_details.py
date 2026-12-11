@@ -81,6 +81,29 @@ def _arguments(args: object) -> dict[str, Any]:
     return result
 
 
+def mcp_payload(result: MCPToolCallResult | None) -> object:
+    payload = getattr(result, "structuredContent", None)
+    if isinstance(payload, dict) and set(payload) == {"result"}:
+        return payload["result"]
+    return payload
+
+
+def mcp_result_outcome(result: MCPToolCallResult | None) -> str:
+    if getattr(result, "isError", False) or getattr(result, "status", None) == "error":
+        return "tool_error"
+    payload = mcp_payload(result)
+    if isinstance(payload, dict):
+        if payload.get("error") or payload.get("success") is False:
+            return "tool_error"
+        if payload.get("total") == 0 or any(
+            payload.get(key) == [] for key in ("data_points", "logs", "topics", "services")
+        ):
+            return "no_results"
+    if payload is None and getattr(result, "content", None) == []:
+        return "no_results"
+    return "success"
+
+
 def mcp_details(
     request: MCPToolCallRequest,
     result: MCPToolCallResult | None = None,
@@ -88,14 +111,11 @@ def mcp_details(
     attempts: int,
     error: Exception | None = None,
 ) -> dict[str, Any]:
-    payload = getattr(result, "structuredContent", None)
-    if isinstance(payload, dict) and set(payload) == {"result"}:
-        payload = payload["result"]
-    output: dict[str, Any] = {"outcome": "success", "attempts": attempts}
+    payload = mcp_payload(result)
+    output: dict[str, Any] = {"outcome": mcp_result_outcome(result), "attempts": attempts}
     if error:
         output.update(outcome="transport_error", error_type=type(error).__name__)
     elif getattr(result, "isError", False):
-        output["outcome"] = "tool_error"
         error_text = next((block.text for block in result.content if block.type == "text"), "")
         if error_text:
             output["error_preview"] = _preview(error_text, 240)
@@ -124,12 +144,8 @@ def mcp_details(
                 _fields(entry, ("timestamp", "level"))
                 for entry in logs[:_LIMIT] if isinstance(entry, dict)
             ]
-        if payload.get("error") or payload.get("success") is False:
-            output["outcome"] = "tool_error"
-            if isinstance(payload.get("error"), str):
-                output["error_preview"] = _preview(payload["error"], 240)
-        elif payload.get("total") == 0 or data_points == []:
-            output["outcome"] = "no_results"
+        if output["outcome"] == "tool_error" and isinstance(payload.get("error"), str):
+            output["error_preview"] = _preview(payload["error"], 240)
     elif isinstance(payload, (bool, int, float)):
         output["value"] = payload
 

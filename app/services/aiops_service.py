@@ -3,15 +3,24 @@
 基于 LangGraph 官方教程实现
 """
 
-from contextlib import aclosing
-from typing import AsyncGenerator, Dict, Any
-from langgraph.graph import StateGraph, END
-from langgraph.checkpoint.memory import MemorySaver
+from collections.abc import AsyncGenerator
+from contextlib import AsyncExitStack, aclosing
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+from uuid import UUID, uuid4
+
+import aiosqlite
+from anyio import CancelScope
+from filelock import FileLock, Timeout
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langgraph.graph import END, StateGraph
 from loguru import logger
 
-from app.agent.aiops import PlanExecuteState, planner, executor, replanner
+from app.agent.aiops import PlanExecuteState, executor, planner, replanner
+from app.agent.aiops.runtime import DiagnosisRuntime
+from app.config import config
 from app.core.tracing import TracedRun
-
 
 # 节点名称常量
 NODE_PLANNER = "planner"
@@ -22,10 +31,10 @@ NODE_REPLANNER = "replanner"
 class AIOpsService:
     """通用 Plan-Execute-Replan 服务"""
 
-    def __init__(self):
+    def __init__(self, db_path: str | Path | None = None):
         """初始化服务"""
-        self.checkpointer = MemorySaver()
-        self.graph = self._build_graph()
+        self.db_path = Path(db_path or config.aiops_db_path).resolve()
+        self.workflow = self._build_graph()
         logger.info("Plan-Execute-Replan Service 初始化完成")
 
     def _build_graph(self):
@@ -33,7 +42,7 @@ class AIOpsService:
         logger.info("构建工作流图...")
 
         # 创建状态图
-        workflow = StateGraph(PlanExecuteState)
+        workflow = StateGraph(PlanExecuteState, context_schema=DiagnosisRuntime)
 
         # 添加节点
         workflow.add_node(NODE_PLANNER, planner)      # 制定计划
@@ -74,17 +83,13 @@ class AIOpsService:
             }
         )
 
-        # 编译工作流
-        compiled_graph = workflow.compile(checkpointer=self.checkpointer)
-
-        logger.info("工作流图构建完成")
-        return compiled_graph
+        return workflow
 
     async def execute(
         self,
         user_input: str,
         session_id: str = "default"
-    ) -> AsyncGenerator[Dict[str, Any], None]:
+    ) -> AsyncGenerator[dict[str, Any]]:
         """
         执行 Plan-Execute-Replan 流程
 
@@ -95,74 +100,180 @@ class AIOpsService:
         Yields:
             Dict[str, Any]: 流式事件
         """
-        logger.info(f"[会话 {session_id}] 开始执行任务: {user_input}")
+        run = self._run(str(uuid4()), user_input=user_input, session_id=session_id)
+        async with aclosing(run):
+            async for event in run:
+                yield event
 
-        trace = TracedRun("aiops.diagnose", session_id)
+    async def resume(self, run_id: UUID) -> AsyncGenerator[dict[str, Any]]:
+        async with aclosing(self._run(str(run_id))) as events:
+            async for event in events:
+                yield self._diagnosis_event(event)
+
+    async def get_completed_diagnosis(self, session_id: str) -> dict[str, Any] | None:
+        """Read the report and executed steps for an existing diagnosis session."""
+        if not self.db_path.is_file():
+            return None
+
+        async with aiosqlite.connect(f"{self.db_path.as_uri()}?mode=ro", uri=True) as db:
+            async with db.execute(
+                "SELECT run_id FROM aiops_runs WHERE session_id = ? ORDER BY rowid DESC LIMIT 1",
+                (session_id,),
+            ) as cursor:
+                run = await cursor.fetchone()
+            if run is None:
+                return None
+
+            graph = self.workflow.compile(checkpointer=AsyncSqliteSaver(db))
+            snapshot = await graph.aget_state({"configurable": {"thread_id": run[0]}})
+            report = snapshot.values.get("response")
+            if snapshot.next or not report:
+                return None
+
+            steps = [step for step, _ in snapshot.values.get("past_steps", [])]
+            return {"report": report, "steps": steps}
+
+    async def _run(
+        self, run_id: str, *, user_input: str | None = None, session_id: str = "default",
+    ) -> AsyncGenerator[dict[str, Any]]:
+        resumed = user_input is None
+        trace = TracedRun("aiops.diagnose", session_id, run_id=run_id, resumed=resumed)
+        resources = AsyncExitStack()
+        lock = None
         try:
-            # 初始化状态
-            initial_state: PlanExecuteState = {
-                "input": user_input,
-                "plan": [],
-                "past_steps": [],
-                "available_services": None,
-                "response": ""
-            }
+            try:
+                self.db_path.parent.mkdir(parents=True, exist_ok=True)
+                db = await resources.enter_async_context(
+                    aiosqlite.connect(self.db_path, isolation_level=None),
+                )
+                await self._initialize_db(db)
+                if resumed:
+                    async with db.execute(
+                        "SELECT input, started_at FROM aiops_runs WHERE run_id = ?", (run_id,),
+                    ) as cursor:
+                        saved = await cursor.fetchone()
+                    if saved is None:
+                        trace.finish("error")
+                        yield self._error_event(run_id, "run_not_found", "未找到该诊断运行")
+                        return
+                    user_input, started_at = saved
+                else:
+                    started_at = datetime.now().astimezone().isoformat(timespec="seconds")
 
-            events = self.graph.astream(
-                input=initial_state,
-                config=trace.config,
-                stream_mode="updates"
-            )
-            async with aclosing(events):
-                async for event in events:
-                    # 解析事件
-                    for node_name, node_output in event.items():
-                        logger.info(f"节点 '{node_name}' 输出事件")
+                lock = FileLock(f"{self.db_path}.{run_id}.lock")
+                try:
+                    lock.acquire(timeout=0)
+                except Timeout:
+                    trace.finish("error")
+                    yield self._error_event(run_id, "run_in_progress", "该诊断正在执行")
+                    return
+                if not resumed:
+                    await db.execute(
+                        "INSERT INTO aiops_runs (run_id, session_id, input, started_at) VALUES (?, ?, ?, ?)",
+                        (run_id, session_id, user_input, started_at),
+                    )
+                runtime = DiagnosisRuntime(db, run_id, datetime.fromisoformat(started_at))
+                saver = await resources.enter_async_context(
+                    AsyncSqliteSaver.from_conn_string(str(self.db_path)),
+                )
+                graph = self.workflow.compile(checkpointer=saver)
+                snapshot = await graph.aget_state(trace.config) if resumed else None
+                yield {
+                    "type": "status", "stage": "run_resumed" if resumed else "run_started",
+                    "message": "恢复诊断" if resumed else "开始诊断", "run_id": run_id,
+                }
+                if snapshot is None or snapshot.created_at is None:
+                    initial_state: PlanExecuteState | None = {
+                        "input": user_input,
+                        "plan": [],
+                        "past_steps": [],
+                        "available_services": None,
+                        "response": "",
+                    }
+                else:
+                    initial_state = None
 
-                        # 根据节点类型生成不同的事件
-                        if node_name == NODE_PLANNER:
-                            yield self._format_planner_event(node_output)
+                if initial_state is not None or snapshot.next:
+                    completed_steps = len(snapshot.values.get("past_steps", [])) if snapshot else 0
+                    events = await resources.enter_async_context(aclosing(graph.astream(
+                        initial_state, config=trace.config, context=runtime,
+                        stream_mode="updates", durability="sync",
+                    )))
+                    formatters = {
+                        NODE_PLANNER: self._format_planner_event,
+                        NODE_REPLANNER: self._format_replanner_event,
+                    }
+                    async for update in events:
+                        if update.get("__metadata__", {}).get("cached"):
+                            continue
+                        for node, output in update.items():
+                            if node == NODE_EXECUTOR:
+                                completed_steps += len((output or {}).get("past_steps", []))
+                                formatted = self._format_executor_event(output, completed_steps)
+                            elif node in formatters:
+                                formatted = formatters[node](output)
+                            else:
+                                continue
+                            yield {**formatted, "run_id": run_id}
+                    snapshot = await graph.aget_state(trace.config)
+                response = snapshot.values.get("response", "")
+            finally:
+                # SSE disconnects cancel the request scope. Finish closing graph and SQLite
+                # before releasing the lock to a concurrent resume request.
+                try:
+                    with CancelScope(shield=True):
+                        await resources.aclose()
+                finally:
+                    if lock is not None:
+                        lock.release()
 
-                        elif node_name == NODE_EXECUTOR:
-                            yield self._format_executor_event(node_output)
-
-                        elif node_name == NODE_REPLANNER:
-                            yield self._format_replanner_event(node_output)
-
-            # 获取最终状态
-            final_state = self.graph.get_state(trace.config)
-            final_response = ""
-
-            # 安全地获取响应（处理 values 可能为 None 的情况）
-            if final_state and final_state.values:
-                final_response = final_state.values.get("response", "")
-
-            # 发送完成事件
             trace.finish("completed")
             yield {
-                "type": "complete",
-                "stage": "complete",
-                "message": "任务执行完成",
-                "response": final_response
+                "type": "complete", "stage": "complete", "message": "任务执行完成",
+                "response": response, "run_id": run_id,
             }
-
-            logger.info(f"[会话 {session_id}] 任务执行完成")
-
-        except Exception as e:
+        except Exception as error:
             trace.finish("error")
-            logger.error(f"[会话 {session_id}] 任务执行失败: {e}", exc_info=True)
-            yield {
-                "type": "error",
-                "stage": "error",
-                "message": f"任务执行出错: {str(e)}"
-            }
+            logger.exception("诊断运行 {} 失败", run_id)
+            yield self._error_event(run_id, "execution_failed", f"任务执行出错: {error}")
         finally:
             trace.finish("cancelled")
+
+    @staticmethod
+    async def _initialize_db(db: aiosqlite.Connection) -> None:
+        async with db.executescript("""
+            CREATE TABLE IF NOT EXISTS aiops_runs (
+                run_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, input TEXT NOT NULL,
+                started_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS aiops_tool_calls (
+                id INTEGER PRIMARY KEY, run_id TEXT NOT NULL, server TEXT NOT NULL,
+                tool TEXT NOT NULL, arguments TEXT NOT NULL, outcome TEXT NOT NULL,
+                attempts INTEGER NOT NULL, reused INTEGER NOT NULL, result TEXT
+            );
+            CREATE INDEX IF NOT EXISTS aiops_tool_result_lookup
+                ON aiops_tool_calls (run_id, server, tool, arguments) WHERE result IS NOT NULL;
+        """):
+            pass
+
+    @staticmethod
+    def _error_event(run_id: str, code: str, message: str) -> dict:
+        return {"type": "error", "stage": "error", "run_id": run_id, "code": code, "message": message}
+
+    @staticmethod
+    def _diagnosis_event(event: dict) -> dict:
+        if event["type"] != "complete":
+            return event
+        return {
+            "type": "complete", "stage": "diagnosis_complete", "message": "诊断流程完成",
+            "run_id": event["run_id"],
+            "diagnosis": {"status": "completed", "report": event["response"]},
+        }
 
     async def diagnose(
         self,
         session_id: str = "default"
-    ) -> AsyncGenerator[Dict[str, Any], None]:
+    ) -> AsyncGenerator[dict[str, Any]]:
         """
         AIOps 诊断接口（兼容旧接口）
 
@@ -251,22 +362,9 @@ class AIOpsService:
         events = self.execute(aiops_task, session_id)
         async with aclosing(events):
             async for event in events:
-                # 转换事件格式以兼容旧的 API
-                if event.get("type") == "complete":
-                    # 将 response 包装为 diagnosis 格式
-                    yield {
-                        "type": "complete",
-                        "stage": "diagnosis_complete",
-                        "message": "诊断流程完成",
-                        "diagnosis": {
-                            "status": "completed",
-                            "report": event.get("response", "")
-                        }
-                    }
-                else:
-                    yield event
+                yield self._diagnosis_event(event)
 
-    def _format_planner_event(self, state: Dict | None) -> Dict:
+    def _format_planner_event(self, state: dict | None) -> dict:
         """格式化 Planner 节点事件"""
         if not state:
             return {
@@ -284,7 +382,7 @@ class AIOpsService:
             "plan": plan
         }
 
-    def _format_executor_event(self, state: Dict | None) -> Dict:
+    def _format_executor_event(self, state: dict | None, completed_steps: int) -> dict:
         """格式化 Executor 节点事件"""
         if not state:
             return {
@@ -301,7 +399,7 @@ class AIOpsService:
             return {
                 "type": "step_complete",
                 "stage": "step_executed",
-                "message": f"步骤执行完成 ({len(past_steps)}/{len(past_steps) + len(plan)})",
+                "message": f"步骤执行完成 ({completed_steps}/{completed_steps + len(plan)})",
                 "current_step": last_step,
                 "remaining_steps": len(plan)
             }
@@ -312,7 +410,7 @@ class AIOpsService:
                 "message": "开始执行步骤"
             }
 
-    def _format_replanner_event(self, state: Dict | None) -> Dict:
+    def _format_replanner_event(self, state: dict | None) -> dict:
         """格式化 Replanner 节点事件"""
         if not state:
             return {
